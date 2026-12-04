@@ -5,7 +5,7 @@ using Xunit;
 namespace CloudMesh.Xml.Tests.Bounded;
 
 /// <summary>Every limit, at the limit and one past it, on every path the bytes can take.</summary>
-public class BoundedXmlLimitTests
+public class BoundedXmlLimitTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     private static readonly BoundedXmlOptions Small = new() { MaxNodeBytes = 10, MaxNameBytes = 8, MaxAttributesPerElement = 2, MaxDepth = 3 };
 
@@ -323,13 +323,14 @@ public class BoundedXmlLimitTests
         }
 
         var allocated = Xb.Allocated(Run);
+        output.WriteLine(name + " of 16 MiB: refused with " + refused?.Error + ", allocated " + allocated + " bytes, " + delivered + " characters were given to the parser");
 
         Assert.NotNull(refused);
         Assert.Equal(expected, refused!.Error);
         Assert.True(allocated < 8L << 20, name + " of 16 MiB allocated " + allocated + " bytes before it was refused");
         // The parser was given nothing like the whole token: at most a limit's worth of it, and a comment, CDATA or PI none of it.
         Assert.True(delivered < (2 << 20), name + ": the parser was given " + delivered + " characters");
-        if (name is "comment" or "cdata" or "pi") Assert.True(delivered < 64, name + ": the parser was given " + delivered + " characters of an oversized node");
+        if (name is "comment" or "cdata" or "pi" or "attribute" or "attribute before the element") Assert.True(delivered < 64, name + ": the parser was given " + delivered + " characters of an oversized node");
     }
 
     [Fact]
@@ -345,6 +346,7 @@ public class BoundedXmlLimitTests
             return Task.CompletedTask;
         }, warmup: 0);
 
+        output.WriteLine("a plain XmlReader allocates " + allocated + " bytes for a 16 MiB comment");
         Assert.True(allocated > Size, "A plain XmlReader allocated only " + allocated + " bytes for a 16 MiB comment");
     }
 }

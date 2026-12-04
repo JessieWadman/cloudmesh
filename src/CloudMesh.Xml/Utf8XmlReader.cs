@@ -129,6 +129,7 @@ public ref struct Utf8XmlReader
 {
     private readonly ReadOnlySpan<byte> _data;
     private readonly bool _isFinalBlock;
+    private readonly bool _emitPartialText;
 
     private int _position;
     private int _depth;
@@ -160,14 +161,31 @@ public ref struct Utf8XmlReader
         ReadOnlySpan<byte> utf8Xml,
         bool isFinalBlock = true,
         Utf8XmlReaderState state = default)
+        : this(utf8Xml, isFinalBlock, state, skipByteOrderMark: true, emitPartialText: false)
+    {
+    }
+
+    // The seam the bounded front (BoundedXmlTextReader) is built on. It reads a document block by block, so:
+    //  - skipByteOrderMark: false. A reader constructed for a later block at depth 0 would otherwise drop three bytes
+    //    that merely look like a byte order mark; the front strips the real one itself, once, at the start.
+    //  - emitPartialText: true. In a non-final block, text that has no '<' after it yet is returned as a Text token of
+    //    what there is, instead of "need more", so a long run of text streams through and is never held. The next Read
+    //    continues the run.
+    internal Utf8XmlReader(
+        ReadOnlySpan<byte> utf8Xml,
+        bool isFinalBlock,
+        Utf8XmlReaderState state,
+        bool skipByteOrderMark,
+        bool emitPartialText)
     {
         _data = utf8Xml;
         _isFinalBlock = isFinalBlock;
+        _emitPartialText = emitPartialText;
 
         _position = 0;
         _depth = state.Depth;
 
-        if (_depth == 0 && _data.StartsWith("\uFEFF"u8))
+        if (skipByteOrderMark && _depth == 0 && _data.StartsWith("\uFEFF"u8))
         {
             _position = 3;
         }
@@ -626,7 +644,7 @@ public ref struct Utf8XmlReader
 
         if (relative < 0)
         {
-            if (!_isFinalBlock)
+            if (!_isFinalBlock && !_emitPartialText)
                 return false;
 
             relative =

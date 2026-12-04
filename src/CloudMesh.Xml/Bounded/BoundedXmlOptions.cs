@@ -32,10 +32,9 @@ public sealed record BoundedXmlOptions
 
     /// <summary>
     /// Bytes of one comment, CDATA section, processing instruction or attribute value (the content between the
-    /// delimiters). Default 1 MiB. A comment, CDATA section or processing instruction is buffered whole (up to this
-    /// limit) before it is handed on; an attribute value is handed on as it is read and counted as it goes, so a value
-    /// past the limit is refused at the limit. The one attribute taken by an <see cref="XmlAttributeDivert"/> is not
-    /// subject to this limit: it is streamed to the caller instead of being held.
+    /// delimiters). Default 1 MiB. Each is held whole by the front (up to this limit) until its end has been seen, and only
+    /// then handed on to the parser, so no part of one over the limit is ever handed on. The one attribute taken by an
+    /// <see cref="XmlAttributeDivert"/> is not subject to this limit: it is streamed to the caller instead of being held.
     /// </summary>
     public int MaxNodeBytes { get; init; } = DefaultMaxNodeBytes;
 

@@ -172,7 +172,7 @@ public class BoundedXmlFeedTests
     }
 
     [Fact]
-    public async Task An_oversized_attribute_value_is_given_to_the_xml_reader_at_most_up_to_the_limit()
+    public async Task An_oversized_attribute_value_is_refused_before_the_xml_reader_is_given_any_of_it()
     {
         var options = new BoundedXmlOptions { MaxNodeBytes = 1000 };
         var counted = new CountingTextReader(new BoundedXmlTextReader(new GeneratedStream("<a b=\"", 5_000_000, "\"/>"), options));
@@ -180,7 +180,53 @@ public class BoundedXmlFeedTests
 
         await Assert.ThrowsAsync<BoundedXmlException>(async () => { while (await reader.ReadAsync()) { } });
 
-        Assert.InRange(counted.Chars, 1, 1000 + "<a b=\"".Length);
+        Assert.Equal("<a b=\"".Length, counted.Chars); // the tag so far, and not a byte of the value
+    }
+
+    [Fact]
+    public void An_attribute_value_is_passed_on_only_when_it_is_closed_and_a_tag_as_it_is_read()
+    {
+        var parts = new[] { "<a b=\"1234", "5678\" c=\"1\"", "/>" };
+        long delivered = 0;
+        var seen = new List<long>();
+        var stream = new StagedStream(parts.Select(p => Xb.Bytes(p)).ToArray(), () => seen.Add(delivered));
+        using var text = new BoundedXmlTextReader(stream);
+        var buffer = new char[64];
+        var all = new System.Text.StringBuilder();
+        int n;
+        while ((n = text.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            delivered += n;
+            all.Append(buffer, 0, n);
+        }
+
+        Assert.Equal(string.Concat(parts), all.ToString());
+        // What had been passed on when the source was asked for each part: nothing; the tag as far as the value that was still open; then the value, once closed, and the second
+        // attribute, which closed in the same part; then the whole.
+        Assert.Equal([0L, "<a b=\"".Length, (parts[0] + parts[1]).Length, all.Length], seen.ToArray());
+    }
+
+    private sealed class StagedStream(byte[][] parts, Action beforeRead) : Stream
+    {
+        private int _index;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            beforeRead();
+            if (_index >= parts.Length) return 0;
+            var part = parts[_index++];
+            part.CopyTo(buffer, offset);
+            return part.Length;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     [Fact]
@@ -201,6 +247,31 @@ public class BoundedXmlFeedTests
         var refused = Assert.Throws<BoundedXmlException>(() => { while (reader.Read()) { } });
 
         Assert.Equal(BoundedXmlError.NodeTooLarge, refused.Error);
+    }
+
+    [Fact]
+    public void A_text_reader_input_is_bounded_too()
+    {
+        using var reader = BoundedXml.CreateReader(new StringReader("<a><!--" + new string('x', 2 * 1024 * 1024) + "--></a>"));
+
+        Assert.Throws<BoundedXmlException>(() => { while (reader.Read()) { } });
+    }
+
+    [Fact]
+    public async Task A_source_that_really_is_asynchronous_is_read_the_same_with_big_and_small_reads()
+    {
+        var xml = "<a x=\"1\"><!-- c --><b>" + new string('t', 50_000) + "</b><d value=\"QUJD\"/></a>";
+        foreach (var chunk in new[] { 1, 7, 4096, 100_000 })
+        foreach (var readSize in new[] { 1, 13, 8192, 1 << 20 })
+        {
+            using var plain = new BoundedXmlTextReader(new YieldingStream(Xb.Bytes(xml), chunk));
+            Assert.Equal(xml, await Xb.ReadAllAsync(plain, readSize));
+
+            var sink = new CapturingSink("h");
+            using var diverting = new BoundedXmlTextReader(new YieldingStream(Xb.Bytes(xml), chunk), null, Xb.Divert("/a/d/@value", sink.TakeAsync));
+            Assert.Equal(xml.Replace("QUJD", "h"), await Xb.ReadAllAsync(diverting, readSize));
+            Assert.Equal("ABC"u8.ToArray(), sink.Bytes);
+        }
     }
 
     [Fact]

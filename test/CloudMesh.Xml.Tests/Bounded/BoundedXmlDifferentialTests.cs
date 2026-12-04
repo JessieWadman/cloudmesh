@@ -117,6 +117,11 @@ public class BoundedXmlDifferentialTests
         "<a>&amp</a>",
         "<a>&#</a>",
         "<a>&</a>",
+        "<a>&am",
+        "<a>&#x4",
+        "<a>&#",
+        "<a b=\"&am",
+        "<a>text &",
         "<a b=\"&\"/>",
         // DTD lookalikes
         "<a><!DOCTYPE a></a>",
@@ -168,12 +173,13 @@ public class BoundedXmlDifferentialTests
     ];
 
     [Fact]
-    public async Task Ten_thousand_mutated_documents_are_read_the_same_way_by_the_front_and_the_parser()
+    public async Task Thirty_thousand_mutated_documents_are_read_the_same_way_by_the_front_and_the_parser()
     {
         const string Alphabet = "<>/\"'=&;!-[]?: \nxA#";
         var random = new Random(20260101);
         var watch = System.Diagnostics.Stopwatch.StartNew();
-        for (var i = 0; i < 10_000; i++)
+        int accepted = 0, parserRefused = 0, frontRefused = 0;
+        for (var i = 0; i < 30_000; i++)
         {
             var sb = new StringBuilder(Seeds[random.Next(Seeds.Length)]);
             for (var m = random.Next(1, 4); m > 0 && sb.Length > 0; m--)
@@ -191,9 +197,11 @@ public class BoundedXmlDifferentialTests
 
             var xml = sb.ToString();
             var plain = await Xb.PlainNodesAsync(xml);
+            if (plain.EndsWith("XmlException", StringComparison.Ordinal)) parserRefused++; else accepted++;
             foreach (var chunk in new[] { 1, 5, 4096 })
             {
                 var bounded = await Xb.BoundedNodesAsync(xml, chunk);
+                if (chunk == 1 && bounded.EndsWith("Refused", StringComparison.Ordinal)) frontRefused++;
                 if (plain.EndsWith("XmlException", StringComparison.Ordinal))
                     Assert.True(bounded.EndsWith("XmlException", StringComparison.Ordinal) || bounded.EndsWith("Refused", StringComparison.Ordinal),
                         "System.Xml refuses " + Show(xml) + " but behind the front (chunk " + chunk + ") it read:\n" + bounded);
@@ -202,6 +210,10 @@ public class BoundedXmlDifferentialTests
             }
         }
 
+        // The mutations must be a real mix: documents the parser accepts (and so must be read the same), ones it refuses, and ones the front refuses first.
+        Assert.InRange(accepted, 1000, 29_000);
+        Assert.InRange(parserRefused, 1000, 29_000);
+        Assert.InRange(frontRefused, 100, 29_000);
         Assert.True(watch.Elapsed < TimeSpan.FromMinutes(3), "It took " + watch.Elapsed);
     }
 

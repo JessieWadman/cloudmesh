@@ -284,7 +284,7 @@ public class BoundedXmlPassThroughTests
     [Fact]
     public async Task A_string_input_with_a_byte_order_mark_character_is_read_without_it()
     {
-        using var text = new BoundedXmlTextReader(new StringReader("﻿<a>\U0001F600</a>"));
+        using var text = new BoundedXmlTextReader(new StringReader("\uFEFF<a>\U0001F600</a>"));
 
         Assert.Equal("<a>\U0001F600</a>", await Xb.ReadAllAsync(text, 1));
     }
@@ -303,7 +303,7 @@ public class BoundedXmlPassThroughTests
     public async Task A_byte_order_mark_that_is_not_at_the_start_is_text_and_is_not_dropped()
     {
         // Utf8XmlReader drops three bytes that look like a mark at the start of a block at depth 0: later in the document they are text.
-        var xml = "<a/>﻿<b/>";
+        var xml = "<a/>\uFEFF<b/>";
 
         Assert.Equal(xml, await Xb.FrontAsync(Xb.Bytes(xml), 1));
         Assert.Equal(xml, await Xb.FrontAsync(Xb.Bytes(xml), 4096));

@@ -324,6 +324,15 @@ public class XmlAttributeDivertTests
         Assert.Throws<InvalidOperationException>(() => diverting.ReadToEnd());
     }
 
+    [Fact]
+    public void A_synchronous_xml_reader_that_reaches_a_value_to_take_out_says_it_needs_the_asynchronous_read()
+    {
+        var divert = Xb.Divert("/a/d/@value", new CapturingSink().TakeAsync);
+        using var reader = BoundedXml.CreateDivertingReader(new MemoryStream(Xb.Bytes("<a><d value=\"QUJD\"/></a>")), divert, out _);
+
+        Assert.Throws<InvalidOperationException>(() => { while (reader.Read()) { } });
+    }
+
     // ---- review/xml-divert: inputs where the diverting reader and the parser must agree ----
 
     [Theory]
@@ -336,11 +345,15 @@ public class XmlAttributeDivertTests
         var reversed = "<Binary xmlns:x=\"urn:x\"><data value='{\"upload\":\"0b6e9cbb-2ddc-4b3c-9d4d-3f6bd1f3a001\"}' x:value=\"QUJD\"/></Binary>";
         var exact = "<Binary><data value=\"QUJD\" value=\"QUJD\"/></Binary>";
 
-        foreach (var document in new[] { xml, reversed, exact })
+        foreach (var document in new[] { xml, exact })
         {
             var refused = await Xb.RefusedAsync(document, chunk: 5, divert: Xb.Divert("/Binary/data/@value", new CapturingSink().TakeAsync, many));
             Assert.Equal(BoundedXmlError.DuplicateAttribute, refused.Error);
         }
+
+        // When the handle-like text comes first it is the one taken, and it is not base64: the message is refused there, before the second is seen. Refused either way.
+        var first = await Xb.RefusedAsync(reversed, chunk: 5, divert: Xb.Divert("/Binary/data/@value", new CapturingSink().TakeAsync, many));
+        Assert.True(first.Error is BoundedXmlError.InvalidBase64 or BoundedXmlError.DuplicateAttribute, first.Error.ToString());
     }
 
     [Fact]
