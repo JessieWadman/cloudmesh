@@ -13,6 +13,7 @@ the fly into pooled buffers.
 - **Targets:** .NET 8, 9, 10, 11 — **License:** MIT
 - **Allocation-free UTF-8 tokenizer:** `Utf8XmlReader` parses directly from `ReadOnlySpan<byte>` with zero heap allocations.
 - **Automatic encoding detection & transcoding:** Parse arbitrary XML encodings seamlessly via `EncodedXmlReader`.
+- **Bounded front for untrusted XML:** `BoundedXml.CreateReader` puts caps on every node, refuses DTDs, and can stream one base64 attribute out of a document, in front of any `XmlReader`.
 
 ---
 
@@ -152,6 +153,101 @@ transformer.Transform(legacyBytes, writer, flush: true);
 
 ReadOnlySpan<byte> utf8Bytes = writer.WrittenSpan;
 ```
+
+---
+
+## Reading untrusted XML: the bounded front
+
+`System.Xml.XmlReader` holds a comment, a CDATA section, a processing instruction, an attribute name or value, and all
+the attributes of a start tag **in full**, and nothing in `XmlReaderSettings` bounds one node: a 16 MiB comment costs it
+about 100 MB, per document. The bounded front sits in front of any `XmlReader` (and so `XDocument`, `XmlDocument`,
+`XPathDocument`, `XslCompiledTransform`) and refuses an oversized node *before* the parser has held it.
+
+```csharp
+using CloudMesh.Xml;
+
+// An ordinary XmlReader. Limits are per node; the defaults are a megabyte, 256-byte names, 1024 attributes, 1024 levels.
+using var reader = BoundedXml.CreateReader(stream, new XmlReaderSettings { Async = true });
+
+var options = new BoundedXmlOptions { MaxNodeBytes = 64 * 1024, MaxTextBytes = 1 << 20 };
+using var strict = BoundedXml.CreateReader(stream, settings, options);
+
+try { while (await reader.ReadAsync()) { /* ... */ } }
+catch (BoundedXmlException ex)   // an XmlException; ex.Error says what, ex.Limit names the option. No values from the document.
+{
+    Console.WriteLine($"{ex.Error}: {ex.Message}");
+}
+```
+
+How it is built: the front reads the bytes (a byte order mark or the encoding the XML declaration names is honoured, via
+`XmlEncodingDetector`; non-UTF-8 input is transcoded in chunks by `CodePageTransformer`, the pieces `EncodedXmlReader`
+is made of), and follows the markup with `Utf8XmlReader` over a pooled buffer, in non-final blocks. A comment, CDATA
+section, processing instruction or end tag that has not ended is kept and read again when more arrives, and one that is
+still unfinished at its limit is refused, so the buffer never holds more than `MaxNodeBytes` plus 32 KiB. A start tag is read by a
+resumable reader of its own (a value can be larger than any buffer), with the same grammar and stricter. The parser is then
+given characters through `BoundedXmlTextReader`, a `TextReader`, so the declared encoding is not applied a second time.
+
+### What is limited
+
+| Option | Default | Limits |
+|---|---|---|
+| `MaxNodeBytes` | 1 MiB | a comment, CDATA section, processing instruction, or one attribute value |
+| `MaxNameBytes` | 256 | an element or attribute name (prefix included), and an end tag |
+| `MaxAttributesPerElement` | 1024 | attributes of one start tag |
+| `MaxDepth` | 1024 | nesting of elements |
+| `MaxStartTagBytes` | 4 x `MaxNodeBytes` | the whole start tag (the parser holds its attributes together) |
+| `MaxTextBytes` | none | a run of text between markup |
+
+Sizes are UTF-8 bytes of the transcoded document. A DTD is always refused (`BoundedXmlError.DtdNotAllowed`), whatever the
+reader settings say. **Text is streamed, never held**, so `ReadElementContentAsBase64` and `ReadValueChunk` stay incremental and a
+64 MiB text node costs what a 1 MiB one does; set `MaxTextBytes` for a consumer that materialises text (DOM, XPath, `ReadString`).
+
+### What it guarantees, and what it does not
+
+For the options given, the `XmlReader` behind the front is never given:
+
+- a comment, CDATA section, processing instruction or attribute value larger than `MaxNodeBytes`, **not even part of one** (each is held in the
+  front until its end is seen, which is why the front holds at most `MaxNodeBytes` plus 32 KiB);
+- more than `MaxStartTagBytes` of a start tag (a tag is handed on as it is read, one value at a time, and counted as it goes, so the parser can hold at most
+  that much of an oversized tag before the read that would pass it throws);
+- a name, attribute list or nesting past its limit, or a DTD;
+- a start tag, comment, CDATA section, processing instruction or end tag that the front could not frame (it is refused, never guessed):
+  the front and the parser agree on where every token ends, which the tests check against `System.Xml` on a corpus of hostile documents
+  and on tens of thousands of mutated ones.
+
+It does not validate names, character data, entity references, namespaces or matching end tags (the parser still does), and it does not
+shrink the parser's own memory beyond the limits: a DOM still holds the document, so bound the size of the input where that matters.
+A refusal comes from the `Read` that reaches it, after everything before it has been delivered. Instances are not thread safe.
+
+### Taking a document out of an attribute
+
+An `XmlReader` cannot stream an attribute value (FHIR XML puts a whole attachment in `<data value="...base64..."/>`). A divert takes the
+base64 value of **one** attribute out on the way, decodes it in pooled chunks into a sink you provide, and shows the parser a replacement:
+
+```csharp
+var path = XmlAttributePath.Parse("/DocumentReference/content/attachment/data/@value");
+var divert = new XmlAttributeDivert(path, async (decoded, ct) =>
+{
+    var handle = await store.SaveAsync(decoded, ct);   // `decoded` is a Stream of the decoded bytes
+    return handle;                                       // what the parser sees as the attribute value
+});
+
+using var reader = BoundedXml.CreateDivertingReader(stream, divert, out var text, new XmlReaderSettings { Async = true });
+while (await reader.ReadAsync()) { /* the data attribute reads as the handle */ }
+Console.WriteLine(text.Count);   // how many values were taken
+```
+
+The attribute is found by element path plus attribute **local name**, prefix-insensitive (`fhir:data` is `data`, `x:value` is `value`); a `*` step matches any
+element, and `xmlns` declarations are never the attribute. Whitespace in the value is skipped and numeric references (`&#xA;`, `&#43;`) are understood; a
+named entity is refused, as is anything that is not base64 (`BoundedXmlError.InvalidBase64`, `EntityInValue`). An element that carries the attribute twice under
+different prefixes is refused (`DuplicateAttribute`), a single-match divert (`many: false`, the default) refuses a second match in the document (`MatchedMoreThanOnce`), and
+`many: true` takes at most `maxItems`. The diverted value is not held to `MaxNodeBytes` (it is streamed, memory is a few pooled buffers whatever its size); the sink must
+discard what it took if the read later throws. A diverted value needs the asynchronous read (`XmlReaderSettings.Async`).
+
+### `BoundedXmlTextReader`
+
+`BoundedXmlTextReader` is the front itself: a `TextReader` over a `Stream` (or a `TextReader`) that yields only what it has checked, for anything that reads a `TextReader`.
+Dispose it to return the pooled buffers. Reads that the source answers synchronously complete synchronously and allocate nothing.
 
 ---
 
