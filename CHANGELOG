@@ -1,5 +1,14 @@
 # 2026-12-04
 
+- Behavior change (CloudMesh.Variant): `Value` merges the improvements of the expression-mapping spike's union.
+  - New: typed `Equals`/`GetHashCode`/`==` (decimal scale and signed zero aware), `TryCoerce<T>`, `Kind`, `IsInline`,
+    `ToObject()`, `TryGetReferenceOrNull<T>`, constructors and conversions for `nint`, `nuint`, `Int128`, `UInt128`,
+    `Half`, `DateOnly`, `TimeOnly`, `TimeSpan`, `Guid`, `decimal`.
+  - Structs of up to 16 bytes are stored inline whatever their layout, including one or two object references,
+    odd sizes and any `Nullable<T>` through an unconstrained `T`. `DateTimeOffset` is stored whole for every offset.
+  - `Value` is now 32 bytes (was 24) and a plain sequential struct, which the JIT can keep in registers: create and
+    read of an `int` drops from about 7 ns to about 1.5 ns.
+  - Removed internals: `PackedDateTimeOffset`, `TypeFlags`, `NullableTemplate`. See docs/value-vs-spike-variant.md.
 - Feature (CloudMesh.Xml): a bounded streaming front for untrusted XML. `BoundedXml.CreateReader(Stream | TextReader, settings, options)` returns an ordinary
   `XmlReader` that reads through `BoundedXmlTextReader`: a comment, CDATA section, processing instruction or attribute value over `BoundedXmlOptions.MaxNodeBytes` (1 MiB),
   a name over 256 bytes, more than 1024 attributes on a tag, nesting over 1024 levels, or any DTD is refused with `BoundedXmlException` (an `XmlException`) before the parser has held it.
@@ -7,7 +16,8 @@
   `CodePageTransformer` (byte order mark, declared and legacy encodings, in chunks).
 - Feature (CloudMesh.Xml): `XmlAttributeDivert` streams the base64 value of one attribute (found by element path and attribute local name, prefix-insensitive) out of the document into
   a caller sink in pooled chunks, and shows the parser a replacement value, for example FHIR XML `<data value="..."/>`.
-- No existing API changed. `Utf8XmlReader` gained two internal constructor options the front uses (no byte order mark skipping on a later block, and partial text in a non-final block).
+- (CloudMesh.Xml) No existing XML API changed. `Utf8XmlReader` gained two internal constructor options the front uses (no byte order mark skipping on a later block, and partial text in a non-final block).
+
 # 2026-11-21
 
 - Behavior change (CloudMesh.Uuid): `Uuid.Create()` is now strictly increasing within a process, across threads.

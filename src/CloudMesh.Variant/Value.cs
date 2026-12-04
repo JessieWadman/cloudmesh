@@ -7,135 +7,185 @@ using System.Runtime.InteropServices;
 
 namespace CloudMesh.Variant;
 
+/// <summary>The category of the value held by a <see cref="Value"/>.</summary>
+public enum ValueKind : byte
+{
+    Null, Boolean, Byte, SByte, Char, Int16, UInt16, Int32, UInt32, Int64, UInt64,
+    IntPtr, UIntPtr, Int128, UInt128, Half, Single, Double, Decimal, Guid,
+    DateOnly, TimeOnly, TimeSpan, DateTime, DateTimeOffset, String, Enum, Struct, Object
+}
+
 /// <summary>
-/// A boxing-free discriminated union that can carry any common value type (or any reference) in a single,
-/// fixed-size 24-byte struct (an object reference plus a 16-byte inline union).
+/// A boxing-free discriminated union that carries any common value type (or any reference) in a fixed-size,
+/// 32-byte struct: two object slots plus a 16-byte scalar buffer.
 /// </summary>
 /// <remarks>
 /// <para>
-/// When you need to gather arbitrary values into an array or pass them around as a common type, the usual
-/// approach is an <c>object?[]</c> — but storing a value type as <see cref="object"/> <b>boxes</b> it
-/// (a heap allocation per value). In hot paths this can mean millions of allocations and heavy GC pressure:
-/// </para>
-/// <code>
-/// object?[] values = new object?[3];
-/// values[0] = 4;     // int    → boxed (heap allocation)
-/// values[1] = null;  // null   → no boxing
-/// values[2] = true;  // bool   → boxed (heap allocation)
-/// </code>
-/// <para>
-/// <see cref="Value"/> stores primitives, enums, <see cref="Guid"/>, <see cref="DateTime"/>,
-/// <see cref="DateTimeOffset"/>, <see cref="ArraySegment{T}"/> of <see cref="byte"/>/<see cref="char"/>, and
-/// small unmanaged <see langword="struct"/>s <b>inline</b> in an overlapped field, so none of them box:
-/// </para>
-/// <code>
-/// Value[] values = new Value[3];
-/// values[0] = 4;     // int   → no boxing
-/// values[1] = null;  // null  → no boxing
-/// values[2] = true;  // bool  → no boxing
-///
-/// int i = values[0].As&lt;int&gt;();      // round-trips back out without boxing
-/// bool b = (bool)values[2];         // explicit conversion operators also work
-/// </code>
-/// <para>
-/// Read a value back with <see cref="As{T}"/> (throws on a type mismatch) or <see cref="TryGetValue{T}"/>
-/// (returns <see langword="false"/>). Both honour <see cref="Nullable{T}"/>: a stored <c>int</c> can be read
-/// as <c>int?</c>, and a stored <see langword="null"/> reads back as any nullable or reference type. Reference
-/// types and large/managed structs are still held as a plain object reference (no extra allocation beyond the
-/// object itself). Use <see cref="Type"/> and <see cref="IsNull"/> to inspect what is stored.
+/// Storing a value type as <see cref="object"/> boxes it. <see cref="Value"/> instead keeps primitives, enums,
+/// <see cref="Guid"/>, <see cref="decimal"/>, <see cref="DateTime"/>, <see cref="DateTimeOffset"/> (any offset, any date),
+/// and every other struct of up to 16 bytes inline, including structs holding one or two object references.
+/// Reference types are held as-is, so object identity is kept. Structs larger than 16 bytes box once on entry.
 /// </para>
 /// <para>
-/// The layout is <see cref="LayoutKind.Explicit"/>: an <see cref="object"/> reference (either the payload
-/// itself, or an internal type-flag marker identifying the inline value's type) overlaps with an inline
-/// <c>Union</c> holding the bits of value types.
+/// Layout: <c>_object</c> is the payload itself (reference types, boxed values, arrays of an
+/// <see cref="ArraySegment{T}"/>) or the type flag of an inline case. <c>_second</c> is the GC-tracked slot for
+/// the references of an inline struct. <c>_union</c> holds the scalar bits. A struct with two references uses
+/// <c>_object</c> and <c>_second</c> for them and records its type id and a marker in the scalar buffer.
+/// All reference slots are ordinary managed fields, so the GC always sees and relocates them.
+/// </para>
+/// <para>
+/// Equality and hashing are typed: a stored <c>1.0m</c> equals <c>1.00m</c>, <c>0.0</c> equals <c>-0.0</c>, and an inline
+/// value equals the same value held boxed. A stored <c>int</c> never equals a stored <c>long</c>.
 /// </para>
 /// </remarks>
-[StructLayout(LayoutKind.Explicit, CharSet = CharSet.Unicode)]
-public readonly partial struct Value
+[StructLayout(LayoutKind.Sequential)]
+public readonly partial struct Value : IEquatable<Value>
 {
-    [FieldOffset(0)]
-    internal readonly object? _object;
+    /// <summary>The largest struct, in bytes, that is stored inline.</summary>
+    public const int InlineCapacity = 16;
 
-    [FieldOffset(8)]
+    // Stored in Union.High when _object/_second hold the two references of a struct, never by any other case.
+    private const ulong TwoRefMarker = 0x9E3779B97F4A7C15UL;
+
+    // Stands in for a null first reference of a two-reference struct, so _object is non-null for every present value.
+    private static class Sentinel
+    {
+        internal static readonly object NullFirstReference = new();
+    }
+
+    internal readonly object? _object;
+    internal readonly object? _second;
     internal readonly Union _union;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Value(object? tag, object? second, Union union)
+    {
+        _object = tag;
+        _second = second;
+        _union = union;
+    }
+
     /// <summary>
-    /// Wraps a reference (or a boxed value) directly, storing it as-is. Prefer the type-specific constructors
-    /// or <see cref="Create{T}(T)"/> for value types, so they are stored inline rather than boxed.
+    /// Wraps a reference (or an already boxed value) directly and keeps its identity. Prefer the typed constructors or
+    /// <see cref="Create{T}(T)"/> for value types so they are stored inline.
     /// </summary>
-    /// <param name="value">The object to store, or <see langword="null"/>.</param>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Value(object? value)
     {
         _object = value;
+        _second = null;
         _union = default;
     }
 
-    /// <summary>
-    /// Gets the runtime <see cref="System.Type"/> of the stored value, or <see langword="null"/> if the value
-    /// is <see langword="null"/>. Inline value types report their real type (e.g. <c>typeof(int)</c>), not the
-    /// internal storage type.
-    /// </summary>
-    public readonly Type? Type
-    {
-        [SkipLocalsInit]
-        get
-        {
-            Type? type;
-            if (_object is null)
-            {
-                type = null;
-            }
-            else if (_object is TypeFlag typeFlag)
-            {
-                type = typeFlag.Type;
-            }
-            else
-            {
-                type = _object.GetType();
+    /// <summary>Creates a value from an object. A boxed value type is kept as that box.</summary>
+    public static Value Create(object? value) => new(value);
 
-                if (_union.UInt64 != 0 && type.IsArray)
-                {
-                    // We have an ArraySegment
-                    if (type == typeof(byte[]))
-                    {
-                        type = typeof(ArraySegment<byte>);
-                    }
-                    else if (type == typeof(char[]))
-                    {
-                        type = typeof(ArraySegment<char>);
-                    }
-                    else
-                    {
-                        ThrowInvalidOperation();
-                    }
-                }
-            }
-
-            return type;
-        }
-    }
-    
     /// <summary>Gets whether this <see cref="Value"/> stores <see langword="null"/>.</summary>
     public bool IsNull => _object is null;
 
+    /// <summary>Gets whether a non-<see langword="null"/> value is stored.</summary>
+    public bool HasValue
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _object is not null;
+    }
+
+    /// <summary>True when the stored value occupies this struct's own slots (no heap object holds it).</summary>
+    public bool IsInline => TryGetFlag(out _);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IsTwoReference() => _union.High == TwoRefMarker && _object is not null and not TypeFlag;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryGetFlag([NotNullWhen(true)] out TypeFlag? flag)
+    {
+        if (_object is TypeFlag f)
+        {
+            flag = f;
+            return true;
+        }
+        if (_union.High == TwoRefMarker && _object is not null)
+        {
+            flag = FlagRegistry.Get((int)_union.Low);
+            return true;
+        }
+        flag = null;
+        return false;
+    }
+
+    private bool IsSegmentArray => _union.Low != 0 && _union.High != TwoRefMarker && _object is byte[] or char[];
+
     /// <summary>
-    /// Renders the CARRIED value's own <see cref="object.ToString"/>, never this wrapper's. Without this
-    /// override, a struct's default <see cref="ToString"/> (inherited from <see cref="object"/>, since
-    /// <see cref="ValueType"/> does not override it either) returns the wrapper's own full type name —
-    /// <c>"CloudMesh.Variant.Value"</c> — which is exactly the footgun a caller hits by writing
-    /// <c>value.ToString()</c> instead of unwrapping first (e.g. via <see cref="As{T}"/>). This override closes
-    /// that gap so the mistake renders the data, not the carrier's type name.
+    /// Gets the runtime <see cref="System.Type"/> of the stored value, or <see langword="null"/> when the value is
+    /// <see langword="null"/>. Inline value types report their real type.
     /// </summary>
+    public readonly Type? Type
+    {
+        get
+        {
+            if (_object is null) return null;
+            if (TryGetFlag(out var flag)) return flag.Type;
+            if (IsSegmentArray) return _object is byte[] ? typeof(ArraySegment<byte>) : typeof(ArraySegment<char>);
+            return _object.GetType();
+        }
+    }
+
+    /// <summary>Gets the category of the stored value.</summary>
+    public ValueKind Kind
+    {
+        get
+        {
+            if (_object is null) return ValueKind.Null;
+            if (TryGetFlag(out var flag)) return flag.Kind;
+            return Classify(Type!);
+        }
+    }
+
+    /// <summary>Gets the stored value as an <see cref="object"/>. Inline value types are boxed.</summary>
+    public object? ToObject() => TryGetValue<object>(out var boxed) ? boxed : null;
+
+    /// <summary>Renders the carried value's own <see cref="object.ToString"/>, never the wrapper's type name.</summary>
     public override string ToString()
     {
-        if (_object is null)
-            return string.Empty;
-
-        if (_object is TypeFlag flag)
-            return flag.ToObject(this).ToString() ?? string.Empty;
-
+        if (_object is null) return string.Empty;
+        if (TryGetFlag(out var flag)) return flag.Format(in this) ?? string.Empty;
         return _object.ToString() ?? string.Empty;
     }
+
+    #region Equality
+
+    /// <summary>Typed equality: same case type and equal payload (by the payload's own equality), whether inline or boxed.</summary>
+    public bool Equals(Value other)
+    {
+        if (TryGetFlag(out var mine)) return mine.Equal(in this, in other);
+        if (other.TryGetFlag(out var theirs)) return theirs.Equal(in other, in this);
+        return PlainEquals(in other);
+    }
+
+    private bool PlainEquals(in Value other)
+    {
+        if (ReferenceEquals(_object, other._object)) return _union.Low == other._union.Low;
+        if (_object is null || other._object is null || _union.Low != other._union.Low) return false;
+        return _object.GetType() == other._object.GetType() && _object.Equals(other._object);
+    }
+
+    public override bool Equals(object? obj) => obj is Value other && Equals(other);
+
+    // With an object union case, C# can otherwise prefer converting a reference to Value for Equals(Value)
+    // over calling the inherited Equals(object) slot.
+    public bool Equals<T>(T? obj) where T : class => obj is Value other && Equals(other);
+
+    public override int GetHashCode()
+    {
+        if (_object is null) return 0;
+        if (TryGetFlag(out var flag)) return flag.Hash(in this);
+        return _union.Low == 0 ? _object.GetHashCode() : HashCode.Combine(_object.GetHashCode(), _union.Low);
+    }
+
+    public static bool operator ==(Value left, Value right) => left.Equals(right);
+    public static bool operator !=(Value left, Value right) => !left.Equals(right);
+
+    #endregion
 
     [DoesNotReturn]
     private static void ThrowInvalidCast() => throw new InvalidCastException();
@@ -143,953 +193,249 @@ public readonly partial struct Value
     [DoesNotReturn]
     private static void ThrowArgumentNull(string paramName) => throw new ArgumentNullException(paramName);
 
-    [DoesNotReturn]
-    private static void ThrowInvalidOperation() => throw new InvalidOperationException();
-
-    #region Byte
-    public Value(byte value)
-    {
-        this = default;
-        _object = TypeFlags.Byte;
-        _union.Byte = value;
-    }
-
-    public Value(byte? value)
-    {
-        this = default;
-        if (value.HasValue)
-        {
-            _object = TypeFlags.Byte;
-            _union.Byte = value.Value;
-        }
-        else
-        {
-            _object = null;
-        }
-    }
-
-    public static implicit operator Value(byte value) => new(value);
-    public static explicit operator byte(in Value value) => value.As<byte>();
-    public static implicit operator Value(byte? value) => new(value);
-    public static explicit operator byte?(in Value value) => value.As<byte?>();
-    #endregion
-
-    #region SByte
-    public Value(sbyte value)
-    {
-        this = default;
-        _object = TypeFlags.SByte;
-        _union.SByte = value;
-    }
-
-    public Value(sbyte? value)
-    {
-        this = default;
-        if (value.HasValue)
-        {
-            _object = TypeFlags.SByte;
-            _union.SByte = value.Value;
-        }
-        else
-        {
-            _object = null;
-        }
-    }
-
-    public static implicit operator Value(sbyte value) => new(value);
-    public static explicit operator sbyte(in Value value) => value.As<sbyte>();
-    public static implicit operator Value(sbyte? value) => new(value);
-    public static explicit operator sbyte?(in Value value) => value.As<sbyte?>();
-    #endregion
-
-    #region Boolean
-    public Value(bool value)
-    {
-        this = default;
-        _object = TypeFlags.Boolean;
-        _union.Boolean = value;
-    }
-
-    public Value(bool? value)
-    {
-        this = default;
-        if (value.HasValue)
-        {
-            _object = TypeFlags.Boolean;
-            _union.Boolean = value.Value;
-        }
-        else
-        {
-            _object = null;
-        }
-    }
-
-    public static implicit operator Value(bool value) => new(value);
-    public static explicit operator bool(in Value value) => value.As<bool>();
-    public static implicit operator Value(bool? value) => new(value);
-    public static explicit operator bool?(in Value value) => value.As<bool?>();
-    #endregion
-
-    #region Char
-    public Value(char value)
-    {
-        this = default;
-        _object = TypeFlags.Char;
-        _union.Char = value;
-    }
-
-    public Value(char? value)
-    {
-        this = default;
-        if (value.HasValue)
-        {
-            _object = TypeFlags.Char;
-            _union.Char = value.Value;
-        }
-        else
-        {
-            _object = null;
-        }
-    }
-
-    public static implicit operator Value(char value) => new(value);
-    public static explicit operator char(in Value value) => value.As<char>();
-    public static implicit operator Value(char? value) => new(value);
-    public static explicit operator char?(in Value value) => value.As<char?>();
-    #endregion
-
-    #region Int16
-    public Value(short value)
-    {
-        this = default;
-        _object = TypeFlags.Int16;
-        _union.Int16 = value;
-    }
-
-    public Value(short? value)
-    {
-        this = default;
-        if (value.HasValue)
-        {
-            _object = TypeFlags.Int16;
-            _union.Int16 = value.Value;
-        }
-        else
-        {
-            _object = null;
-        }
-    }
-
-    public static implicit operator Value(short value) => new(value);
-    public static explicit operator short(in Value value) => value.As<short>();
-    public static implicit operator Value(short? value) => new(value);
-    public static explicit operator short?(in Value value) => value.As<short?>();
-    #endregion
-
-    #region Int32
-    public Value(int value)
-    {
-        this = default;
-        _object = TypeFlags.Int32;
-        _union.Int32 = value;
-    }
-
-    public Value(int? value)
-    {
-        this = default;
-        if (value.HasValue)
-        {
-            _object = TypeFlags.Int32;
-            _union.Int32 = value.Value;
-        }
-        else
-        {
-            _object = null;
-        }
-    }
-
-    public static implicit operator Value(int value) => new(value);
-    public static explicit operator int(in Value value) => value.As<int>();
-    public static implicit operator Value(int? value) => new(value);
-    public static explicit operator int?(in Value value) => value.As<int?>();
-    #endregion
-
-    #region Int64
-    public Value(long value)
-    {
-        this = default;
-        _object = TypeFlags.Int64;
-        _union.Int64 = value;
-    }
-
-    public Value(long? value)
-    {
-        this = default;
-        if (value.HasValue)
-        {
-            _object = TypeFlags.Int64;
-            _union.Int64 = value.Value;
-        }
-        else
-        {
-            _object = null;
-        }
-    }
-
-    public static implicit operator Value(long value) => new(value);
-    public static explicit operator long(in Value value) => value.As<long>();
-    public static implicit operator Value(long? value) => new(value);
-    public static explicit operator long?(in Value value) => value.As<long?>();
-    #endregion
-
-    #region UInt16
-    public Value(ushort value)
-    {
-        this = default;
-        _object = TypeFlags.UInt16;
-        _union.UInt16 = value;
-    }
-
-    public Value(ushort? value)
-    {
-        this = default;
-        if (value.HasValue)
-        {
-            _object = TypeFlags.UInt16;
-            _union.UInt16 = value.Value;
-        }
-        else
-        {
-            _object = null;
-        }
-    }
-
-    public static implicit operator Value(ushort value) => new(value);
-    public static explicit operator ushort(in Value value) => value.As<ushort>();
-    public static implicit operator Value(ushort? value) => new(value);
-    public static explicit operator ushort?(in Value value) => value.As<ushort?>();
-    #endregion
-
-    #region UInt32
-    public Value(uint value)
-    {
-        this = default;
-        _object = TypeFlags.UInt32;
-        _union.UInt32 = value;
-    }
-
-    public Value(uint? value)
-    {
-        this = default;
-        if (value.HasValue)
-        {
-            _object = TypeFlags.UInt32;
-            _union.UInt32 = value.Value;
-        }
-        else
-        {
-            _object = null;
-        }
-    }
-
-    public static implicit operator Value(uint value) => new(value);
-    public static explicit operator uint(in Value value) => value.As<uint>();
-    public static implicit operator Value(uint? value) => new(value);
-    public static explicit operator uint?(in Value value) => value.As<uint?>();
-    #endregion
-
-    #region UInt64
-    public Value(ulong value)
-    {
-        this = default;
-        _object = TypeFlags.UInt64;
-        _union.UInt64 = value;
-    }
-
-    public Value(ulong? value)
-    {
-        this = default;
-        if (value.HasValue)
-        {
-            _object = TypeFlags.UInt64;
-            _union.UInt64 = value.Value;
-        }
-        else
-        {
-            _object = null;
-        }
-    }
-
-    public static implicit operator Value(ulong value) => new(value);
-    public static explicit operator ulong(in Value value) => value.As<ulong>();
-    public static implicit operator Value(ulong? value) => new(value);
-    public static explicit operator ulong?(in Value value) => value.As<ulong?>();
-    #endregion
-
-    #region Single
-    public Value(float value)
-    {
-        this = default;
-        _object = TypeFlags.Single;
-        _union.Single = value;
-    }
-
-    public Value(float? value)
-    {
-        this = default;
-        if (value.HasValue)
-        {
-            _object = TypeFlags.Single;
-            _union.Single = value.Value;
-        }
-        else
-        {
-            _object = null;
-        }
-    }
-
-    public static implicit operator Value(float value) => new(value);
-    public static explicit operator float(in Value value) => value.As<float>();
-    public static implicit operator Value(float? value) => new(value);
-    public static explicit operator float?(in Value value) => value.As<float?>();
-    #endregion
-
-    #region Double
-    public Value(double value)
-    {
-        this = default;
-        _object = TypeFlags.Double;
-        _union.Double = value;
-    }
-
-    public Value(double? value)
-    {
-        this = default;
-        if (value.HasValue)
-        {
-            _object = TypeFlags.Double;
-            _union.Double = value.Value;
-        }
-        else
-        {
-            _object = null;
-        }
-    }
-
-    public static implicit operator Value(double value) => new(value);
-    public static explicit operator double(in Value value) => value.As<double>();
-    public static implicit operator Value(double? value) => new(value);
-    public static explicit operator double?(in Value value) => value.As<double?>();
-    #endregion
-    
-    #region Guid
-
-    public static implicit operator Value(Guid value) => Value.Create(value);
-    public static implicit operator Value(Guid? value) => Value.Create(value);
-    public static explicit operator Guid?(in Value value) => value.As<Guid?>();
-    public static explicit operator Guid(in Value value) => value.As<Guid>();
-    
-    #endregion
-
-    #region DateTimeOffset
-    public Value(DateTimeOffset value)
-    {
-        this = default;
-        var offset = value.Offset;
-        if (offset.Ticks == 0)
-        {
-            // This is a UTC time
-            _union.Ticks = value.Ticks;
-            _object = TypeFlags.DateTimeOffset;
-        }
-        else if (PackedDateTimeOffset.TryCreate(value, offset, out var packed))
-        {
-            _union.PackedDateTimeOffset = packed;
-            _object = TypeFlags.PackedDateTimeOffset;
-        }
-        else
-        {
-            _object = value;
-        }
-    }
-
-    public Value(DateTimeOffset? value)
-    {
-        this = default;
-        if (!value.HasValue)
-        {
-            _object = null;
-        }
-        else
-        {
-            this = new(value.Value);
-        }
-    }
-
-    public static implicit operator Value(DateTimeOffset value) => new(value);
-    public static explicit operator DateTimeOffset(in Value value) => value.As<DateTimeOffset>();
-    public static implicit operator Value(DateTimeOffset? value) => new(value);
-    public static explicit operator DateTimeOffset?(in Value value) => value.As<DateTimeOffset?>();
-    #endregion
-
-    #region DateTime
-    public Value(DateTime value)
-    {
-        this = default;
-
-        _union.DateTime = value;
-        _object = TypeFlags.DateTime;
-    }
-
-    public Value(DateTime? value)
-    {
-        this = default;
-        if (value.HasValue)
-        {
-            _object = TypeFlags.DateTime;
-            _union.DateTime = value.Value;
-        }
-        else
-        {
-            _object = value;
-        }
-    }
-
-    public static implicit operator Value(DateTime value) => new(value);
-    public static explicit operator DateTime(in Value value) => value.As<DateTime>();
-    public static implicit operator Value(DateTime? value) => new(value);
-    public static explicit operator DateTime?(in Value value) => value.As<DateTime?>();
-    #endregion
-
     #region ArraySegment
     public Value(ArraySegment<byte> segment)
     {
-        this = default;
-        var array = segment.Array;
-        if (array is null)
-        {
-            ThrowArgumentNull(nameof(segment));
-        }
-
-        _object = array;
-        if (segment is { Offset: 0, Count: 0 })
-        {
-            _union.UInt64 = ulong.MaxValue;
-        }
-        else
-        {
-            _union.Segment = (segment.Offset, segment.Count);
-        }
+        if (segment.Array is null) ThrowArgumentNull(nameof(segment));
+        _object = segment.Array;
+        _second = null;
+        _union = SegmentBits(segment.Offset, segment.Count);
     }
-
-    public static implicit operator Value(ArraySegment<byte> value) => new(value);
-    public static explicit operator ArraySegment<byte>(in Value value) => value.As<ArraySegment<byte>>();
 
     public Value(ArraySegment<char> segment)
     {
-        this = default;
-        var array = segment.Array;
-        if (array is null)
-        {
-            ThrowArgumentNull(nameof(segment));
-        }
-
-        _object = array;
-        if (segment is { Offset: 0, Count: 0 })
-        {
-            _union.UInt64 = ulong.MaxValue;
-        }
-        else
-        {
-            _union.Segment = (segment.Offset, segment.Count);
-        }
+        if (segment.Array is null) ThrowArgumentNull(nameof(segment));
+        _object = segment.Array;
+        _second = null;
+        _union = SegmentBits(segment.Offset, segment.Count);
     }
 
+    // Offset in the low half, count in the high half; (0, 0) is ulong.MaxValue so a segment is never all-zero.
+    private static Union SegmentBits(int offset, int count)
+        => new() { Low = offset == 0 && count == 0 ? ulong.MaxValue : (uint)offset | ((ulong)(uint)count << 32) };
+
+    public static implicit operator Value(ArraySegment<byte> value) => new(value);
+    public static explicit operator ArraySegment<byte>(in Value value) => value.As<ArraySegment<byte>>();
     public static implicit operator Value(ArraySegment<char> value) => new(value);
     public static explicit operator ArraySegment<char>(in Value value) => value.As<ArraySegment<char>>();
-    #endregion
-    
-    #region Array 
     public static implicit operator Value(Array value) => new(value);
     public static explicit operator Array(in Value value) => value.As<Array>();
+
+    private ArraySegment<TElement> ReadSegment<TElement>(TElement[] array)
+        => _union.Low == ulong.MaxValue
+            ? new ArraySegment<TElement>(array, 0, 0)
+            : new ArraySegment<TElement>(array, (int)(uint)_union.Low, (int)(_union.Low >> 32));
     #endregion
-    
-    #region Decimal
-    public static implicit operator Value(decimal value) => Value.Create(value);
-    public static explicit operator decimal(in Value value) => value.As<decimal>();
-    public static implicit operator Value(decimal? value) => Value.Create(value);
-    public static explicit operator decimal?(in Value value) => value.As<decimal?>();
-    #endregion
-    
-    #region T
+
+    #region Create
+
     /// <summary>
-    /// Creates a <see cref="Value"/> from a value of an arbitrary type <typeparamref name="T"/>, choosing the
-    /// boxing-free inline representation whenever possible.
+    /// Creates a <see cref="Value"/> from any value, choosing the boxing-free inline representation whenever
+    /// one exists: structs up to <see cref="InlineCapacity"/> bytes (with or without object references), any
+    /// <see cref="Nullable{T}"/> (stored as its underlying value or null), and references (kept by identity).
     /// </summary>
-    /// <typeparam name="T">The type of the value being stored. May be a primitive, a nullable primitive, an
-    /// enum, a small unmanaged struct, or any reference type.</typeparam>
-    /// <param name="value">The value to store.</param>
-    /// <returns>A <see cref="Value"/> wrapping <paramref name="value"/>.</returns>
-    /// <remarks>
-    /// Primitives, their <see cref="Nullable{T}"/> forms, <see cref="DateTime"/>, <see cref="DateTimeOffset"/>,
-    /// <see cref="ArraySegment{T}"/> of <see cref="byte"/>/<see cref="char"/>, enums, and any unmanaged struct
-    /// small enough to fit inline are stored <b>without boxing</b>. Everything else is stored as an object
-    /// reference. This is the generic entry point used when <typeparamref name="T"/> is only known at
-    /// compile time (e.g. from a generic method); the implicit conversion operators call into it.
-    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Value Create<T>(T value)
     {
-        var valueType = typeof(T);
-        // Explicit cast for types we don't box
-        if (valueType == typeof(bool)) return new(Unsafe.As<T, bool>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(byte)) return new(Unsafe.As<T, byte>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(sbyte)) return new(Unsafe.As<T, sbyte>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(char)) return new(Unsafe.As<T, char>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(short)) return new(Unsafe.As<T, short>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(int)) return new(Unsafe.As<T, int>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(long)) return new(Unsafe.As<T, long>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(ushort)) return new(Unsafe.As<T, ushort>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(uint)) return new(Unsafe.As<T, uint>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(ulong)) return new(Unsafe.As<T, ulong>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(float)) return new(Unsafe.As<T, float>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(double)) return new(Unsafe.As<T, double>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(DateTime)) return new(Unsafe.As<T, DateTime>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(DateTimeOffset)) return new(Unsafe.As<T, DateTimeOffset>(ref Unsafe.AsRef(in value)));
-
-        if (valueType == typeof(bool?)) return new(Unsafe.As<T, bool?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(byte?)) return new(Unsafe.As<T, byte?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(sbyte?)) return new(Unsafe.As<T, sbyte?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(char?)) return new(Unsafe.As<T, char?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(short?)) return new(Unsafe.As<T, short?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(int?)) return new(Unsafe.As<T, int?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(long?)) return new(Unsafe.As<T, long?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(ushort?)) return new(Unsafe.As<T, ushort?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(uint?)) return new(Unsafe.As<T, uint?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(ulong?)) return new(Unsafe.As<T, ulong?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(float?)) return new(Unsafe.As<T, float?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(double?)) return new(Unsafe.As<T, double?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(DateTime?)) return new(Unsafe.As<T, DateTime?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(DateTimeOffset?)) return new(Unsafe.As<T, DateTimeOffset?>(ref Unsafe.AsRef(in value)));
-
-        // decimal? and Guid? have no dedicated constructor, so they route through the Nullable<T> overload
-        // below. Without these two lines they would fall through to the size check, where
-        // Unsafe.SizeOf<decimal?>() (24) and Unsafe.SizeOf<Guid?>() (20) exceed the 16-byte union and the
-        // value would be boxed — even though only the 16-byte payload ever needs to fit.
-        if (valueType == typeof(decimal?)) return Create(Unsafe.As<T, decimal?>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(Guid?)) return Create(Unsafe.As<T, Guid?>(ref Unsafe.AsRef(in value)));
-
-        if (valueType == typeof(ArraySegment<byte>)) return new(Unsafe.As<T, ArraySegment<byte>>(ref Unsafe.AsRef(in value)));
-        if (valueType == typeof(ArraySegment<char>)) return new(Unsafe.As<T, ArraySegment<char>>(ref Unsafe.AsRef(in value)));
-        
-        if (typeof(T).IsEnum)
+        if (!typeof(T).IsValueType)
+            return new Value((object?)value);
+        if (typeof(T).IsGenericType && PayloadType<T>.NullableUnderlyingType is not null)
         {
-            Debug.Assert(Unsafe.SizeOf<T>() <= sizeof(ulong));
-            return new Value(StraightCastFlag<T>.Instance, Unsafe.As<T, ulong>(ref value));
+            return PackNullable(value);
         }
-        
-        if (!RuntimeHelpers.IsReferenceOrContainsReferences<T>())
-        {
-            var size = Unsafe.SizeOf<T>();
-
-            if (size <= Unsafe.SizeOf<Union>())
-            {
-                Union union = default;
-                Unsafe.As<Union, T>(ref union) = value;
-                return new Value(StraightCastFlag<T>.Instance, in union);
-            }
-        }
-
-        return new Value(value);
+        if (typeof(T) == typeof(ArraySegment<byte>)) return new Value(Unsafe.As<T, ArraySegment<byte>>(ref value));
+        if (typeof(T) == typeof(ArraySegment<char>)) return new Value(Unsafe.As<T, ArraySegment<char>>(ref value));
+        if (Unsafe.SizeOf<T>() > InlineCapacity)
+            return new Value((object?)value);
+        if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+            return PackManaged(ref value);
+        return new Value(StraightCastFlag<T>.Instance, null, PackBits(ref value));
     }
 
     /// <summary>
-    /// Creates a <see cref="Value"/> from a <see cref="Nullable{T}"/> without boxing, by unwrapping it to
-    /// either <see langword="null"/> or its underlying value.
+    /// Creates a <see cref="Value"/> from a <see cref="Nullable{T}"/>: null when empty, otherwise the underlying value stored inline.
     /// </summary>
-    /// <typeparam name="T">The underlying type of the nullable.</typeparam>
-    /// <param name="value">The value to store, which may have no value.</param>
-    /// <returns>A <see cref="Value"/> wrapping <paramref name="value"/>.</returns>
-    /// <remarks>
-    /// <para>
-    /// A <see cref="Value"/> records "no value" as a <see langword="null"/> object reference, so the
-    /// <see cref="Nullable{T}"/> has-value flag never needs to be stored — which means only the underlying
-    /// <typeparamref name="T"/> has to fit the inline union, not <c>Nullable&lt;T&gt;</c>. That matters for the
-    /// 16-byte payloads: <c>Unsafe.SizeOf&lt;decimal?&gt;()</c> is 24 and <c>Unsafe.SizeOf&lt;Guid?&gt;()</c> is
-    /// 20 once the flag and its padding are counted, both over the 16-byte union, while <c>decimal</c> and
-    /// <c>Guid</c> themselves fit it exactly.
-    /// </para>
-    /// <para>
-    /// The compiler prefers this overload over <see cref="Create{T}(T)"/> whenever the argument is a nullable
-    /// whose type is known at the call site, so <typeparamref name="T"/> is the <i>underlying</i> type and no
-    /// runtime size or type test is needed.
-    /// </para>
-    /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static Value Create<T>(T? value)
-        where T : struct
-        => value.HasValue ? Create(value.Value) : default;
+    public static Value Create<T>(T? value) where T : struct
+        => value.HasValue ? Create<T>(value.GetValueOrDefault()) : default;
 
-    [SkipLocalsInit]
-    private Value(object o, ulong u)
+    // The size is a JIT constant per value type. Widening the small unsigned load avoids a partial-width
+    // stack store followed by a wider reload.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Union PackBits<T>(T value) => PackBits(ref value);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Union PackBits<T>(ref T value)
     {
-        Unsafe.SkipInit(out _union);
-        _object = o;
-        _union.UInt64 = u;
+        ref byte start = ref Unsafe.As<T, byte>(ref value);
+        switch (Unsafe.SizeOf<T>())
+        {
+            case 1: return new Union { Low = start };
+            case 2: return new Union { Low = Unsafe.ReadUnaligned<ushort>(ref start) };
+            case 4: return new Union { Low = Unsafe.ReadUnaligned<uint>(ref start) };
+            case 8: return new Union { Low = Unsafe.ReadUnaligned<ulong>(ref start) };
+            case 16: return Unsafe.ReadUnaligned<Union>(ref start);
+            default:
+                // Odd sizes copy exactly their own bytes into zeroed storage.
+                Union bits = default;
+                Unsafe.CopyBlockUnaligned(ref Unsafe.As<Union, byte>(ref bits), ref start, (uint)Unsafe.SizeOf<T>());
+                return bits;
+        }
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal T ReadInline<T>()
+        => Unsafe.As<Union, T>(ref Unsafe.AsRef(in _union));
+
+    #endregion
+
+    #region TryGetValue / As
 
     /// <summary>
-    /// Attempts to read the stored value as <typeparamref name="T"/> without boxing.
+    /// Attempts to read the stored value as <typeparamref name="T"/> without boxing when <typeparamref name="T"/> is the
+    /// stored type. Honours <see cref="Nullable{T}"/> (a stored <c>int</c> reads as <c>int?</c>; a stored null
+    /// succeeds for any nullable). Reading an inline value as an interface or <see cref="object"/> it implements boxes
+    /// it, as any such conversion must. No implicit widening: a stored <c>int</c> is not a <c>long</c>.
     /// </summary>
-    /// <typeparam name="T">The type to read the value as. Honours <see cref="Nullable{T}"/> — a stored
-    /// primitive can be read as its nullable form, and a stored <see langword="null"/> succeeds for any
-    /// nullable or reference type.</typeparam>
-    /// <param name="value">When this returns <see langword="true"/>, the extracted value; otherwise the
-    /// default of <typeparamref name="T"/>.</param>
-    /// <returns><see langword="true"/> if the stored value is compatible with <typeparamref name="T"/>;
-    /// otherwise <see langword="false"/>.</returns>
-    /// <example>
-    /// <code>
-    /// Value v = 42;
-    /// v.TryGetValue&lt;int&gt;(out var i);   // true, i == 42
-    /// v.TryGetValue&lt;int?&gt;(out var n);  // true, n == 42
-    /// v.TryGetValue&lt;long&gt;(out _);      // false — no implicit widening
-    /// </code>
-    /// </example>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly bool TryGetValue<T>(out T value)
+    public readonly bool TryGetValue<T>([MaybeNullWhen(false)] out T value)
     {
-        bool success;
-        
-        // Checking the type gets all the non-relevant compares elided by the JIT
-        if (_object is not null && ((typeof(T) == typeof(bool) && _object == TypeFlags.Boolean)
-            || (typeof(T) == typeof(byte) && _object == TypeFlags.Byte)
-            || (typeof(T) == typeof(char) && _object == TypeFlags.Char)
-            || (typeof(T) == typeof(double) && _object == TypeFlags.Double)
-            || (typeof(T) == typeof(short) && _object == TypeFlags.Int16)
-            || (typeof(T) == typeof(int) && _object == TypeFlags.Int32)
-            || (typeof(T) == typeof(long) && _object == TypeFlags.Int64)
-            || (typeof(T) == typeof(sbyte) && _object == TypeFlags.SByte)
-            || (typeof(T) == typeof(float) && _object == TypeFlags.Single)
-            || (typeof(T) == typeof(ushort) && _object == TypeFlags.UInt16)
-            || (typeof(T) == typeof(uint) && _object == TypeFlags.UInt32)
-            || (typeof(T) == typeof(ulong) && _object == TypeFlags.UInt64)))
+        if (typeof(T).IsValueType)
         {
-            value = CastTo<T>();
-            success = true;
-        }
-        /*
-        else if (typeof(T) == typeof(Guid))
-        {
-            value = Unsafe.As<Guid, T>(ref Unsafe.AsRef(in _union.Guid));
-            success = true;
-        }
-        else if (typeof(T) == typeof(Guid?))
-        {
-            if (_object == null)
+            if (typeof(T).IsGenericType && PayloadType<T>.NullableUnderlyingType is not null)
             {
-                value = default!;
-                success = true;
+                return TryGetNullable(out value);
             }
-            else
+            if (Unsafe.SizeOf<T>() <= InlineCapacity)
             {
-                Guid? temp = _union.Guid;
-                value = Unsafe.As<Guid?, T>(ref Unsafe.AsRef(in temp));
-                success = true;
+                if (!RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+                {
+                    if (ReferenceEquals(_object, StraightCastFlag<T>.Instance))
+                    {
+                        value = ReadInline<T>();
+                        return true;
+                    }
+                }
+                else if (TryReadManaged(out value))
+                {
+                    return true;
+                }
             }
-        }*/
-        else if (typeof(T) == typeof(DateTime) && _object == TypeFlags.DateTime)
-        {
-            value = Unsafe.As<DateTime, T>(ref Unsafe.AsRef(in _union.DateTime));
-            success = true;
+            return TryGetValueSlow(out value);
         }
-        else if (typeof(T) == typeof(DateTimeOffset) && _object == TypeFlags.DateTimeOffset)
+        if (typeof(T) != typeof(object) && typeof(T) != typeof(byte[]) && typeof(T) != typeof(char[])
+            && _union.High != TwoRefMarker && _object is T reference)
         {
-            var dateTimeOffset = new DateTimeOffset(_union.Ticks, TimeSpan.Zero);
-            value = Unsafe.As<DateTimeOffset, T>(ref Unsafe.AsRef(in dateTimeOffset));
-            success = true;
+            value = reference;
+            return true;
         }
-        else if (typeof(T) == typeof(DateTimeOffset) && _object == TypeFlags.PackedDateTimeOffset)
-        {
-            var dateTimeOffset = _union.PackedDateTimeOffset.Extract();
-            value = Unsafe.As<DateTimeOffset, T>(ref Unsafe.AsRef(in dateTimeOffset));
-            success = true;
-        }
-        else if (typeof(T).IsValueType)
-        {
-            success = TryGetValueSlow(out value);
-        }
-        else
-        {
-            success = TryGetObjectSlow(out value);
-        }
-
-        return success;
+        return TryGetObjectSlow(out value);
     }
 
-    private readonly bool TryGetValueSlow<T>(out T value)
+    /// <summary>A null-capable reference read: both an empty value and a compatible reference succeed.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryGetReferenceOrNull<T>(out T? value) where T : class
     {
-        // Single return has a significant performance benefit.
+        if (HasValue) return TryGetValue<T>(out value);
+        value = null;
+        return true;
+    }
 
-        bool result = false;
+    private bool ReadNullableObject<T>([MaybeNullWhen(false)] out T value)
+    {
+        if (ToObject() is T result)
+        {
+            value = result;
+            return true;
+        }
+        value = default!;
+        return !HasValue;
+    }
 
-        if (_object is null)
+    // Value-type T that is not an inline match: a boxed value, a segment, null, or a different inline case.
+    private bool TryGetValueSlow<T>([MaybeNullWhen(false)] out T value)
+    {
+        if (_object is not null && _union.High != TwoRefMarker)
         {
-            // A null is stored, it can only be assigned to a reference type or nullable.
-            value = default!;
-            result = Nullable.GetUnderlyingType(typeof(T)) is not null;
-        }
-        else if (typeof(T).IsEnum && _object is TypeFlag<T> typeFlag)
-        {
-            value = typeFlag.To(in this);
-            result = true;
-        }
-        else if (_object is TypeFlag<T> typeFlag2)
-        {
-            value = typeFlag2.To(in this);
-            result = true;
-        }
-        else if (_object is T t)
-        {
-            value = t;
-            result = true;
-        }
-        else if (typeof(T) == typeof(ArraySegment<byte>))
-        {
-            var bits = _union.UInt64;
-            if (bits != 0 && _object is byte[] byteArray)
+            if (_object is T boxed)
             {
-                ArraySegment<byte> segment = bits != ulong.MaxValue
-                    ? new(byteArray, _union.Segment.Offset, _union.Segment.Count)
-                    : new(byteArray, 0, 0);
+                value = boxed;
+                return true;
+            }
+            if (typeof(T) == typeof(ArraySegment<byte>) && _union.Low != 0 && _object is byte[] bytes)
+            {
+                var segment = ReadSegment(bytes);
                 value = Unsafe.As<ArraySegment<byte>, T>(ref segment);
-                result = true;
+                return true;
             }
-            else
+            if (typeof(T) == typeof(ArraySegment<char>) && _union.Low != 0 && _object is char[] chars)
             {
-                value = default!;
-            }
-        }
-        else if (typeof(T) == typeof(ArraySegment<char>))
-        {
-            var bits = _union.UInt64;
-            if (bits != 0 && _object is char[] charArray)
-            {
-                ArraySegment<char> segment = bits != ulong.MaxValue
-                    ? new(charArray, _union.Segment.Offset, _union.Segment.Count)
-                    : new(charArray, 0, 0);
+                var segment = ReadSegment(chars);
                 value = Unsafe.As<ArraySegment<char>, T>(ref segment);
-                result = true;
-            }
-            else
-            {
-                value = default!;
+                return true;
             }
         }
-#pragma warning disable CS9193 // Argument should be a variable because it is passed to a 'ref readonly' parameter            
-        else if (typeof(T) == typeof(int?) && _object == TypeFlags.Int32)
-        {
-
-            value = Unsafe.As<int?, T>(ref Unsafe.AsRef((int?)_union.Int32));
-            result = true;
-        }
-        else if (typeof(T) == typeof(long?) && _object == TypeFlags.Int64)
-        {
-            value = Unsafe.As<long?, T>(ref Unsafe.AsRef((long?)_union.Int64));
-            result = true;
-        }
-        else if (typeof(T) == typeof(bool?) && _object == TypeFlags.Boolean)
-        {
-            value = Unsafe.As<bool?, T>(ref Unsafe.AsRef((bool?)_union.Boolean));
-            result = true;
-        }
-        else if (typeof(T) == typeof(float?) && _object == TypeFlags.Single)
-        {
-            value = Unsafe.As<float?, T>(ref Unsafe.AsRef((float?)_union.Single));
-            result = true;
-        }
-        else if (typeof(T) == typeof(double?) && _object == TypeFlags.Double)
-        {
-            value = Unsafe.As<double?, T>(ref Unsafe.AsRef((double?)_union.Double));
-            result = true;
-        }
-        else if (typeof(T) == typeof(uint?) && _object == TypeFlags.UInt32)
-        {
-            value = Unsafe.As<uint?, T>(ref Unsafe.AsRef((uint?)_union.UInt32));
-            result = true;
-        }
-        else if (typeof(T) == typeof(ulong?) && _object == TypeFlags.UInt64)
-        {
-            value = Unsafe.As<ulong?, T>(ref Unsafe.AsRef((ulong?)_union.UInt64));
-            result = true;
-        }
-        else if (typeof(T) == typeof(char?) && _object == TypeFlags.Char)
-        {
-            value = Unsafe.As<char?, T>(ref Unsafe.AsRef((char?)_union.Char));
-            result = true;
-        }
-        else if (typeof(T) == typeof(short?) && _object == TypeFlags.Int16)
-        {
-            value = Unsafe.As<short?, T>(ref Unsafe.AsRef((short?)_union.Int16));
-            result = true;
-        }
-        else if (typeof(T) == typeof(ushort?) && _object == TypeFlags.UInt16)
-        {
-            value = Unsafe.As<ushort?, T>(ref Unsafe.AsRef((ushort?)_union.UInt16));
-            result = true;
-        }
-        else if (typeof(T) == typeof(byte?) && _object == TypeFlags.Byte)
-        {
-            value = Unsafe.As<byte?, T>(ref Unsafe.AsRef((byte?)_union.Byte));
-            result = true;
-        }
-        else if (typeof(T) == typeof(sbyte?) && _object == TypeFlags.SByte)
-        {
-            value = Unsafe.As<sbyte?, T>(ref Unsafe.AsRef((sbyte?)_union.SByte));
-            result = true;
-        }
-        else if (typeof(T) == typeof(DateTime?) && _object == TypeFlags.DateTime)
-        {
-            value = Unsafe.As<DateTime?, T>(ref Unsafe.AsRef((DateTime?)_union.DateTime));
-            result = true;
-        }
-        else if (typeof(T) == typeof(DateTimeOffset?) && _object == TypeFlags.DateTimeOffset)
-        {
-            value = Unsafe.As<DateTimeOffset?, T>(ref Unsafe.AsRef((DateTimeOffset?)new DateTimeOffset(_union.Ticks, TimeSpan.Zero)));
-            result = true;
-        }
-        else if (typeof(T) == typeof(DateTimeOffset?) && _object == TypeFlags.PackedDateTimeOffset)
-        {
-            value = Unsafe.As<DateTimeOffset?, T>(ref Unsafe.AsRef((DateTimeOffset?)_union.PackedDateTimeOffset.Extract()));
-            result = true;
-        }
-#pragma warning restore CS9193 // Argument should be a variable because it is passed to a 'ref readonly' parameter
-        else if (Nullable.GetUnderlyingType(typeof(T)) is { } underlying
-                 && _object is TypeFlag { IsStraightCastFlag: true } straightCastFlag
-                 && straightCastFlag.Type == underlying)
-        {
-            // Asked for a nullable straight-cast value (enum or inline struct — e.g. MyEnum?, Guid?,
-            // MyStruct?) held inline. Rebuild the nullable without boxing.
-            value = straightCastFlag.ToNullable<T>(in this);
-            result = true;
-        }
-        else
-        {
-            value = default!;
-            result = false;
-        }
-
-        return result;
+        value = default!;
+        return false;
     }
 
-    private readonly bool TryGetObjectSlow<T>(out T value)
+    private bool TryGetObjectSlow<T>([MaybeNullWhen(false)] out T value)
     {
-        // Single return has a significant performance benefit.
-
-        bool result = false;
-
         if (_object is null)
         {
             value = default!;
+            return false;
         }
-        else if (typeof(T) == typeof(char[]))
+        if (typeof(T) == typeof(byte[]) || typeof(T) == typeof(char[]))
         {
-            if (_union.UInt64 == 0 && _object is char[])
+            // A segment is not implicitly an array.
+            if (_union.Low == 0 && _object is T array)
             {
-                value = (T)_object;
-                result = true;
+                value = array;
+                return true;
             }
-            else
-            {
-                // Don't allow "implicit" cast to array if we stored a segment.
-                value = default!;
-                result = false;
-            }
-        }
-        else if (typeof(T) == typeof(byte[]))
-        {
-            if (_union.UInt64 == 0 && _object is byte[])
-            {
-                value = (T)_object;
-                result = true;
-            }
-            else
-            {
-                // Don't allow "implicit" cast to array if we stored a segment.
-                value = default!;
-                result = false;
-            }
-        }
-        else if (typeof(T) == typeof(object))
-        {
-            // This case must also come before the _object is T case to make sure we don't leak our flags.
-            if (_object is TypeFlag flag)
-            {
-                value = (T)flag.ToObject(this);
-                result = true;
-            }
-            else if (_union.UInt64 != 0 && _object is char[] chars)
-            {
-                value = _union.UInt64 != ulong.MaxValue
-                    ? (T)(object)new ArraySegment<char>(chars, _union.Segment.Offset, _union.Segment.Count)
-                    : (T)(object)new ArraySegment<char>(chars, 0, 0);
-                result = true;
-            }
-            else if (_union.UInt64 != 0 && _object is byte[] bytes)
-            {
-                value = _union.UInt64 != ulong.MaxValue
-                    ? (T)(object)new ArraySegment<byte>(bytes, _union.Segment.Offset, _union.Segment.Count)
-                    : (T)(object)new ArraySegment<byte>(bytes, 0, 0);
-                result = true;
-            }
-            else
-            {
-                value = (T)_object;
-                result = true;
-            }
-        }
-        else if (_object is T t)
-        {
-            value = t;
-            result = true;
-        }
-        else
-        {
             value = default!;
-            result = false;
+            return false;
         }
-
-        return result;
+        if (typeof(T) != typeof(object) && _union.High != TwoRefMarker && _object is T reference)
+        {
+            value = reference;
+            return true;
+        }
+        if (TryGetFlag(out var flag))
+        {
+            // An inline value may satisfy object, ValueType, Enum, or an interface it implements. Producing
+            // that reference needs a box; a miss does not.
+            if (typeof(T) == typeof(object) || typeof(T).IsAssignableFrom(flag.Type))
+            {
+                value = (T)flag.ToObject(in this);
+                return true;
+            }
+            value = default!;
+            return false;
+        }
+        if (typeof(T) == typeof(object))
+        {
+            if (_union.Low != 0 && _object is byte[] bytes) value = (T)(object)ReadSegment(bytes);
+            else if (_union.Low != 0 && _object is char[] chars) value = (T)(object)ReadSegment(chars);
+            else value = (T)_object;
+            return true;
+        }
+        value = default!;
+        return false;
     }
 
-    /// <summary>
-    /// Reads the stored value as <typeparamref name="T"/> without boxing, throwing if the stored value is not
-    /// compatible.
-    /// </summary>
-    /// <typeparam name="T">The type to read the value as. Honours <see cref="Nullable{T}"/> exactly as
-    /// <see cref="TryGetValue{T}"/> does.</typeparam>
-    /// <returns>The extracted value.</returns>
-    /// <exception cref="InvalidCastException">The stored value is not compatible with
-    /// <typeparamref name="T"/>.</exception>
-    /// <seealso cref="TryGetValue{T}"/>
+    /// <summary>Reads the stored value as <typeparamref name="T"/>, throwing <see cref="InvalidCastException"/> on a mismatch.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly T As<T>()
     {
-        if (!TryGetValue(out T value))
+        if (!TryGetValue(out T? value))
         {
             ThrowInvalidCast();
         }
 
-        return value;
+        return value!;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private readonly T CastTo<T>()
-    {
-        Debug.Assert(typeof(T).IsPrimitive);
-        var value = Unsafe.As<Union, T>(ref Unsafe.AsRef(in _union));
-        return value;
-    }
-    
     #endregion
 }
-

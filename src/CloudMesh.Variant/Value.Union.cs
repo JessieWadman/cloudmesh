@@ -89,6 +89,14 @@ public readonly partial struct Value : IUnion, Value.IUnionMembers
         [MethodImpl(MethodImplOptions.AggressiveInlining)] static Value Create(double? value) => new(value);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] static Value Create(DateTime? value) => new(value);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] static Value Create(DateTimeOffset? value) => new(value);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] static Value Create(nint? value) => new(value);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] static Value Create(nuint? value) => new(value);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] static Value Create(Int128? value) => new(value);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] static Value Create(UInt128? value) => new(value);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] static Value Create(Half? value) => new(value);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] static Value Create(DateOnly? value) => new(value);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] static Value Create(TimeOnly? value) => new(value);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] static Value Create(TimeSpan? value) => new(value);
         // Fully qualified: inside this interface the simple name 'Value' binds to the Value property below.
         // decimal? and Guid? have no dedicated constructor, so they go through the Nullable<T> overload of
         // Create, which unwraps them and stores the 16-byte payload inline.
@@ -124,6 +132,14 @@ public readonly partial struct Value : IUnion, Value.IUnionMembers
         bool TryGetValue(out Guid value);
         bool TryGetValue(out DateTime value);
         bool TryGetValue(out DateTimeOffset value);
+        bool TryGetValue(out nint value);
+        bool TryGetValue(out nuint value);
+        bool TryGetValue(out Int128 value);
+        bool TryGetValue(out UInt128 value);
+        bool TryGetValue(out Half value);
+        bool TryGetValue(out DateOnly value);
+        bool TryGetValue(out TimeOnly value);
+        bool TryGetValue(out TimeSpan value);
         bool TryGetValue(out ArraySegment<byte> value);
         bool TryGetValue(out ArraySegment<char> value);
         bool TryGetValue([MaybeNullWhen(false)] out string value);
@@ -140,13 +156,8 @@ public readonly partial struct Value : IUnion, Value.IUnionMembers
     /// Gets the stored value as an <see cref="object"/>. Inline value types are boxed here — this is the
     /// fallback the compiler only reaches for patterns that have no <c>TryGetValue</c> overload.
     /// </summary>
-    private object? BoxedValue => TryGetValue<object>(out var boxed) ? boxed : null;
+    private object? BoxedValue => ToObject();
 
-    /// <summary>
-    /// Gets whether this <see cref="Value"/> stores a non-<see langword="null"/> value. The inverse of
-    /// <see cref="IsNull"/>; the compiler calls it for the <see langword="null"/> pattern.
-    /// </summary>
-    public bool HasValue => _object is not null;
 
     /// <summary>Attempts to read the stored value as a <see cref="bool"/> without boxing.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)] 
@@ -211,6 +222,38 @@ public readonly partial struct Value : IUnion, Value.IUnionMembers
     /// <summary>Attempts to read the stored value as a <see cref="DateTimeOffset"/> without boxing.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)] 
     public readonly bool TryGetValue(out DateTimeOffset value) => TryGetValue<DateTimeOffset>(out value);
+
+    /// <summary>Attempts to read the stored value as a <see cref="nint"/> without boxing.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TryGetValue(out nint value) => TryGetValue<nint>(out value);
+
+    /// <summary>Attempts to read the stored value as a <see cref="nuint"/> without boxing.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TryGetValue(out nuint value) => TryGetValue<nuint>(out value);
+
+    /// <summary>Attempts to read the stored value as a <see cref="Int128"/> without boxing.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TryGetValue(out Int128 value) => TryGetValue<Int128>(out value);
+
+    /// <summary>Attempts to read the stored value as a <see cref="UInt128"/> without boxing.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TryGetValue(out UInt128 value) => TryGetValue<UInt128>(out value);
+
+    /// <summary>Attempts to read the stored value as a <see cref="Half"/> without boxing.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TryGetValue(out Half value) => TryGetValue<Half>(out value);
+
+    /// <summary>Attempts to read the stored value as a <see cref="DateOnly"/> without boxing.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TryGetValue(out DateOnly value) => TryGetValue<DateOnly>(out value);
+
+    /// <summary>Attempts to read the stored value as a <see cref="TimeOnly"/> without boxing.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TryGetValue(out TimeOnly value) => TryGetValue<TimeOnly>(out value);
+
+    /// <summary>Attempts to read the stored value as a <see cref="TimeSpan"/> without boxing.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TryGetValue(out TimeSpan value) => TryGetValue<TimeSpan>(out value);
 
     /// <summary>Attempts to read the stored value as an <see cref="ArraySegment{T}"/> of bytes.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)] 

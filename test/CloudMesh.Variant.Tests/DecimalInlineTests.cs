@@ -110,6 +110,6 @@ public class DecimalInlineTests
     public void Value_And_Union_Sizes_AreAsDocumented()
     {
         Assert.Equal(16, System.Runtime.CompilerServices.Unsafe.SizeOf<Value.Union>());
-        Assert.Equal(24, System.Runtime.CompilerServices.Unsafe.SizeOf<Value>()); // 8-byte object ref + 16-byte union
+        Assert.Equal(32, System.Runtime.CompilerServices.Unsafe.SizeOf<Value>()); // two 8-byte object slots + 16-byte scalar buffer
     }
 }

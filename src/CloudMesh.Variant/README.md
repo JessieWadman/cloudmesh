@@ -9,7 +9,7 @@ allocations and constant GC pressure, purely to shuttle `int`s and `bool`s aroun
 an overlapped struct field instead, so nothing boxes.
 
 - **Targets:** .NET 8, 9, 10, 11 — **License:** MIT
-- A `Value` is a `readonly struct` of 24 bytes on 64-bit (an 8-byte object reference plus a 16-byte inline union); a `Value[]` is a flat array with no per-element heap objects.
+- A `Value` is a `readonly struct` of 32 bytes on 64-bit (two 8-byte object slots plus a 16-byte scalar buffer); a `Value[]` is a flat array with no per-element heap objects.
 - `As<T>()` / `TryGetValue<T>()` round-trips honour `Nullable<T>` — a stored `int` reads back as `int?`, a stored `null` reads back as any nullable/reference type.
 - On .NET 11, `Value` **is a union type** — assign and `switch` over it like a declared `union`, without the boxing a declared `union` would cost. See [Union support](#union-support-net-11).
 
@@ -41,7 +41,7 @@ values[1] = null;  // null  → no boxing
 values[2] = true;  // bool  → no boxing
 ```
 
-Zero allocations. The array is a contiguous block of 16-byte structs.
+Zero allocations. The array is a contiguous block of 32-byte structs.
 
 ## Reading values back
 
@@ -82,10 +82,10 @@ g.Type;   // typeof(System.Guid)  — reports the real type, not the internal st
 |---|---|
 | Primitives | `bool`, `byte`, `sbyte`, `char`, `short`/`ushort`, `int`/`uint`, `long`/`ulong`, `float`, `double` |
 | Nullable primitives | `int?`, `bool?`, `double?`, `decimal?`, `Guid?`, … (all of the above) — the has-value flag is the null-ness of the reference field, so only the underlying value is stored |
-| Date/time | `DateTime`, `DateTimeOffset` (UTC and common quarter-hour offsets are packed inline) |
+| Date/time | `DateTime`, `DateTimeOffset` (any offset and any date, stored whole), `DateOnly`, `TimeOnly`, `TimeSpan`, `Half`, `Int128`, `UInt128`, `nint`, `nuint` |
 | Identifiers & enums | `Guid`, any `enum` |
 | Buffers | `ArraySegment<byte>`, `ArraySegment<char>` |
-| Small unmanaged structs | any `struct` with no references that fits in the inline union |
+| Small structs | any `struct` of up to 16 bytes, including odd sizes and structs holding one or two object references (kept in GC-tracked slots, safe under compacting GC) |
 | Anything else | reference types & large/managed structs — held as a plain object reference (no extra allocation) |
 
 Values whose type is only known generically go through `Value.Create<T>(value)`, which picks the inline
@@ -188,3 +188,16 @@ There is a runnable demo under [`samples/VariantSample`](../../samples/VariantSa
 ---
 
 MIT © Jessie Wadman. Part of [CloudMesh](https://github.com/JessieWadman/cloudmesh).
+
+
+## Equality, hashing and coercion
+
+`Value` is `IEquatable<Value>` with typed equality: the same case type and an equal payload by the payload's own
+equality. `1.0m` equals `1.00m`, `0.0` equals `-0.0`, and an inline value equals the same value held boxed
+(with the same hash). A stored `int` never equals a stored `long`. None of this allocates.
+
+`TryCoerce<T>` converts between scalars with invariant parsing and formatting and exact range checks, without
+allocating (numeric widening and narrowing, text to number/date/time/guid, `DateTimeOffset` to `DateTime`, ...).
+A null source succeeds for nullable and reference targets and fails for non-nullable value types.
+
+See [docs/value-vs-spike-variant.md](../../docs/value-vs-spike-variant.md) for the design comparison and measurements.

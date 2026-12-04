@@ -65,38 +65,29 @@ public class DateTimeOffsetTests
     }
 
     [Fact]
-    public void NonQuarterHourOffset_FallsBackToBoxing_AndStillRoundTrips()
+    public void NonQuarterHourOffset_IsStoredInlineAndRoundTripsExactly()
     {
-        // 13 minutes is not a multiple of 15, so it can't use the packed fast path; it must still round-trip
-        // exactly via the boxed fallback (Value.cs: `else { _object = value; }`).
+        // The earlier packed encoding could not hold a 13-minute offset and boxed it. DateTimeOffset is 16 bytes,
+        // so it is now stored whole in the scalar buffer for every offset.
         var expected = new DateTimeOffset(2026, 9, 22, 1, 2, 3, TimeSpan.FromMinutes(13));
 
         var value = Value.Create(expected);
 
-        Assert.Equal(expected, value.As<DateTimeOffset>());
-        Assert.IsType<DateTimeOffset>(value._object);
-    }
-
-    [Fact]
-    public void UtcOffset_IsStoredViaTheUnpackedFlag_NotThePackedOne()
-    {
-        var expected = new DateTimeOffset(2026, 9, 22, 1, 2, 3, TimeSpan.Zero);
-
-        var value = Value.Create(expected);
-
-        Assert.Same(Value.TypeFlags.DateTimeOffset, value._object);
-        Assert.Equal(expected, value.As<DateTimeOffset>());
+        Assert.True(value.IsInline);
+        Assert.True(value.As<DateTimeOffset>().EqualsExact(expected));
     }
 
     [Theory]
+    [InlineData(0)]
     [InlineData(330)]   // +05:30
     [InlineData(-210)]  // -03:30
     [InlineData(765)]   // +12:45
-    public void NonZeroQuarterHourOffset_IsStoredViaThePackedFlag(int offsetMinutes)
+    [InlineData(13)]
+    public void EveryOffsetIsStoredInlineWithoutBoxing(int offsetMinutes)
     {
         var value = Value.Create(new DateTimeOffset(2026, 9, 22, 1, 2, 3, TimeSpan.FromMinutes(offsetMinutes)));
 
-        Assert.Same(Value.TypeFlags.PackedDateTimeOffset, value._object);
+        Assert.IsType<Value.StraightCastFlag<DateTimeOffset>>(value._object);
     }
 
     [Fact]
