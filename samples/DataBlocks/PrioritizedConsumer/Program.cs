@@ -79,7 +79,7 @@ internal sealed class PrioritizeByMessageAge : IComparer<Envelope>
     }
     public int Compare(Envelope x, Envelope y)
     {
-        if (!x.Message.TryGetValue<Message>(out var xMessage) || y.Message.TryGetValue<Message>(out var yMessage))
+        if (!x.Message.TryGetValue<Message>(out var xMessage) || !y.Message.TryGetValue<Message>(out var yMessage))
             return -1;
         return xMessage.Id.CompareTo(yMessage.Id);
     }
@@ -95,7 +95,7 @@ internal sealed class PrioritizeByMessagePriority : IComparer<Envelope>
     
     public int Compare(Envelope x, Envelope y)
     {
-        if (!x.Message.TryGetValue<Message>(out var xMessage) || y.Message.TryGetValue<Message>(out var yMessage))
+        if (!x.Message.TryGetValue<Message>(out var xMessage) || !y.Message.TryGetValue<Message>(out var yMessage))
             return 0;
         return xMessage.Priority.CompareTo(yMessage.Priority);
     }
