@@ -1,11 +1,11 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
         <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
         <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
-        <Description>Fast and safe xml reading similar to Utf8JsonReader. Includes Utf8XmlReader and EncodedXmlReader which detects encoding.</Description>
+        <Description>Fast and safe xml reading similar to Utf8JsonReader. Includes Utf8XmlReader and EncodedXmlReader which detects encoding, and a bounded front (BoundedXml) that caps every node of untrusted XML in front of any XmlReader and can stream one base64 attribute out of a document.</Description>
         <PackageReadmeFile>README.md</PackageReadmeFile>
     </PropertyGroup>
 
