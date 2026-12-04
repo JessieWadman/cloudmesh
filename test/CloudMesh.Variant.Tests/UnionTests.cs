@@ -189,7 +189,7 @@ public class UnionTests
         int? maybe = 42;
         Value value = maybe;
 
-        Assert.Same(Value.TypeFlags.Int32, value._object);
+        Assert.Same(Value.StraightCastFlag<int>.Instance, value._object);
         Assert.Equal(typeof(int), value.Type);
     }
 
@@ -245,7 +245,7 @@ public class UnionTests
         // inline union rather than being boxed into _object.
         Value value = 42;
 
-        Assert.Same(Value.TypeFlags.Int32, value._object);
+        Assert.Same(Value.StraightCastFlag<int>.Instance, value._object);
         Assert.Equal(typeof(int), value.Type);
     }
 
