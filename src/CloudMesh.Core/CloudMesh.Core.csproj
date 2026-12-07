@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
 	<PropertyGroup>
 		<ImplicitUsings>enable</ImplicitUsings>
@@ -16,6 +16,10 @@
 	</ItemGroup>
 
 	<!-- Package-scoped readme shown on nuget.org. -->
+	<ItemGroup>
+		<InternalsVisibleTo Include="CloudMesh.Core.Tests" />
+	</ItemGroup>
+
 	<ItemGroup>
 		<None Include="README.md" Pack="true" PackagePath="\" />
 	</ItemGroup>
