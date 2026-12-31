@@ -32,7 +32,16 @@ namespace CloudMesh.DataBlocks
         /// <param name="flushFrequency">Time window after the first message of a batch before the aggregate is flushed.</param>
         /// <param name="bufferSize">Mailbox capacity (backpressure bound).</param>
         protected AggregationDataBlock(TimeSpan flushFrequency, int bufferSize = 1)
-            : base(bufferSize)
+            : this(flushFrequency, bufferSize, TimeProvider.System)
+        {
+        }
+
+        /// <summary>Creates the aggregation block with its flush timer running on <paramref name="timeProvider"/>.</summary>
+        /// <param name="flushFrequency">Time window after the first message of a batch before the aggregate is flushed.</param>
+        /// <param name="bufferSize">Mailbox capacity (backpressure bound).</param>
+        /// <param name="timeProvider">The clock the flush timer runs on; pass a fake provider in tests to advance time deterministically.</param>
+        protected AggregationDataBlock(TimeSpan flushFrequency, int bufferSize, TimeProvider timeProvider)
+            : base(bufferSize, timeProvider)
         {
             this.flushFrequency = flushFrequency;
 
@@ -81,7 +90,8 @@ namespace CloudMesh.DataBlocks
                         this, 
                         flushFrequency, 
                         Flush.Instance, 
-                        this);
+                        this,
+                        TimeProvider);
                     Debug.WriteLine($"[{Path}] Flush timer started");
                 }
             }
@@ -101,7 +111,7 @@ namespace CloudMesh.DataBlocks
                 firstMessageInBatch = false;
                 if (flushTimer is null)
                 {
-                    flushTimer = DataBlockScheduler.ScheduleTellOnceCancelable(this, flushFrequency, Flush.Instance, this);
+                    flushTimer = DataBlockScheduler.ScheduleTellOnceCancelable(this, flushFrequency, Flush.Instance, this, TimeProvider);
                     Debug.WriteLine($"[{Path}] Flush timer started");
                 }
             }

@@ -1,3 +1,11 @@
+# 2026-12-31
+
+- Feature (CloudMesh.DataBlocks): the DataBlock timers take a `TimeProvider`, so tests advance a fake clock instead of sleeping.
+  `DataBlock`, `BufferBlock<T>`, `BufferRouter<T>` and `AggregationDataBlock<T>` gain constructor overloads taking a `TimeProvider`; the idle timeout,
+  the batch age and the flush timers run on it. `DataBlockScheduler.ScheduleTellOnce`, `ScheduleTellOnceCancelable` and `ScheduleTellRepeatedly` gain
+  `TimeProvider` overloads, and their delay is now registered before the call returns (it used to start on a thread-pool thread).
+- (CloudMesh.DataBlocks) No existing constructor or method changed; without a provider everything uses `TimeProvider.System`.
+
 # 2026-12-04
 
 - Behavior change (CloudMesh.Variant): `Value` merges the improvements of the expression-mapping spike's union.

@@ -157,11 +157,19 @@ public abstract class DataBlock :
     private readonly Dictionary<Type, Func<Value, ValueTask<bool>>> fallbackHandlerCache = new();
     private Func<ValueTask>? timeoutHandler;
     private TimeSpan? idleTimeout;
-    private Timer? idleTimer;
-    private long lastActivityTicks;
+    private ITimer? idleTimer;
+    private long lastActivityTimestamp;
+    private readonly TimeProvider timeProvider;
         
     private readonly Task completion;
     private readonly CancellationTokenSource stoppingTokenSource = new();
+    /// <summary>
+    /// The clock behind this block's timers (idle timeout) and elapsed-time measurements. It is
+    /// <see cref="TimeProvider.System"/> unless one was passed to the constructor, so tests can inject a fake clock
+    /// and advance it instead of sleeping. Derived blocks should schedule their own timers from it.
+    /// </summary>
+    protected TimeProvider TimeProvider => timeProvider;
+
     /// <summary>A token that is cancelled when the block begins stopping; observe it in long-running handlers.</summary>
     protected CancellationToken StoppingToken => stoppingTokenSource.Token;
     private bool completed;
@@ -211,6 +219,19 @@ public abstract class DataBlock :
     /// </summary>
     /// <param name="capacity">Maximum number of queued messages before the mailbox applies backpressure.</param>
     public DataBlock(int capacity = 1)
+        : this(capacity, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Creates a block with a bounded mailbox of the given capacity whose timers (idle timeout) and elapsed-time
+    /// measurements run on <paramref name="timeProvider"/>. Pass a fake provider in tests to advance time
+    /// deterministically instead of sleeping.
+    /// </summary>
+    /// <param name="capacity">Maximum number of queued messages before the mailbox applies backpressure.</param>
+    /// <param name="timeProvider">The clock the block's timers run on.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="timeProvider"/> is null.</exception>
+    public DataBlock(int capacity, TimeProvider timeProvider)
         : this(Channel.CreateBounded<Envelope>(new BoundedChannelOptions(capacity)
         {
             // The message loop is the sole reader; multiple producers may submit concurrently.
@@ -218,7 +239,7 @@ public abstract class DataBlock :
             SingleReader = true,
             SingleWriter = false,
             AllowSynchronousContinuations = false,
-        }))
+        }), timeProvider)
     {
     }
 
@@ -229,8 +250,23 @@ public abstract class DataBlock :
     /// <param name="mailbox">The channel to use as the block's mailbox.</param>
 #pragma warning disable CS8618 // Non-nullable field must contain a non-null value when exiting constructor. Consider declaring as nullable.
     public DataBlock(Channel<Envelope> mailbox)
+        : this(mailbox, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Creates a block over a caller-supplied mailbox channel, whose timers (idle timeout) and elapsed-time
+    /// measurements run on <paramref name="timeProvider"/>, and immediately starts its reader loop.
+    /// </summary>
+    /// <param name="mailbox">The channel to use as the block's mailbox.</param>
+    /// <param name="timeProvider">The clock the block's timers run on.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="timeProvider"/> is null.</exception>
+#pragma warning disable CS8618 // Non-nullable field must contain a non-null value when exiting constructor. Consider declaring as nullable.
+    public DataBlock(Channel<Envelope> mailbox, TimeProvider timeProvider)
 #pragma warning restore CS8618 // Non-nullable field must contain a non-null value when exiting constructor. Consider declaring as nullable.
     {
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        this.timeProvider = timeProvider;
         inbox = mailbox;
         completion = Task.Run(RunAsync);
     }
@@ -242,6 +278,17 @@ public abstract class DataBlock :
     /// <param name="inbox">The block whose mailbox channel to share.</param>
     public DataBlock(IDataBlock inbox)
         : this(inbox.GetChannel())
+    {
+    }
+
+    /// <summary>
+    /// Creates a block that shares another block's mailbox channel, with timers running on
+    /// <paramref name="timeProvider"/>.
+    /// </summary>
+    /// <param name="inbox">The block whose mailbox channel to share.</param>
+    /// <param name="timeProvider">The clock the block's timers run on.</param>
+    public DataBlock(IDataBlock inbox, TimeProvider timeProvider)
+        : this(inbox.GetChannel(), timeProvider)
     {
     }
 
@@ -497,8 +544,8 @@ public abstract class DataBlock :
         {
             // A single reusable timer per block, re-armed via Change() — no allocation per reset,
             // so a sliding idle timeout costs nothing on the hot path (see the message loop).
-            lastActivityTicks = Environment.TickCount64;
-            idleTimer ??= new Timer(
+            lastActivityTimestamp = timeProvider.GetTimestamp();
+            idleTimer ??= timeProvider.CreateTimer(
                 static state => ((DataBlock)state!).OnIdleTimerFired(),
                 this,
                 System.Threading.Timeout.InfiniteTimeSpan,
@@ -548,15 +595,14 @@ public abstract class DataBlock :
                             if (idleTimeout is not { } idle)
                                 continue;
 
-                            var idleMs = (long)idle.TotalMilliseconds;
-                            var sinceActivity = Environment.TickCount64 - lastActivityTicks;
-                            if (sinceActivity < idleMs)
+                            var sinceActivity = timeProvider.GetElapsedTime(lastActivityTimestamp);
+                            if (sinceActivity < idle)
                             {
                                 // Not actually idle: a message reset the clock after the timer fired,
                                 // or the one-shot timer fired marginally early. Re-arm for the remaining
                                 // time so a genuine timeout is never lost.
                                 idleTimer?.Change(
-                                    TimeSpan.FromMilliseconds(Math.Max(1, idleMs - sinceActivity)),
+                                    TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerMillisecond, (idle - sinceActivity).Ticks)),
                                     System.Threading.Timeout.InfiniteTimeSpan);
                                 continue;
                             }
@@ -572,7 +618,7 @@ public abstract class DataBlock :
                         // Re-arming a reusable timer via Change() does not allocate.
                         if (idleTimeout is { } activeIdle)
                         {
-                            lastActivityTicks = Environment.TickCount64;
+                            lastActivityTimestamp = timeProvider.GetTimestamp();
                             idleTimer?.Change(activeIdle, System.Threading.Timeout.InfiniteTimeSpan);
                         }
 
