@@ -20,13 +20,34 @@
         /// <param name="message">The message to send.</param>
         /// <param name="sender">The sender to attach, or <see langword="null"/>.</param>
         public static void ScheduleTellOnce<T>(ICanSubmit target, TimeSpan delay, T message, IDataBlockRef? sender)
+            => ScheduleTellOnce(target, delay, message, sender, TimeProvider.System);
+
+        /// <summary>
+        /// Delivers a message to <paramref name="target"/> once, after <paramref name="delay"/> measured on
+        /// <paramref name="timeProvider"/> (fire-and-forget). The delay is registered with the provider before this
+        /// method returns, so a fake clock advanced right afterwards fires it.
+        /// </summary>
+        /// <typeparam name="T">The message type.</typeparam>
+        /// <param name="target">The block to deliver to.</param>
+        /// <param name="delay">Delay before delivery; <see cref="TimeSpan.Zero"/> delivers as soon as possible.</param>
+        /// <param name="message">The message to send.</param>
+        /// <param name="sender">The sender to attach, or <see langword="null"/>.</param>
+        /// <param name="timeProvider">The clock the delay runs on.</param>
+        public static void ScheduleTellOnce<T>(ICanSubmit target, TimeSpan delay, T message, IDataBlockRef? sender,
+            TimeProvider timeProvider)
         {
-            _ = Task.Run(async () =>
+            ArgumentNullException.ThrowIfNull(timeProvider);
+            _ = DeliverOnceAsync(target, delay, message, sender, timeProvider);
+
+            static async Task DeliverOnceAsync(ICanSubmit target, TimeSpan delay, T message, IDataBlockRef? sender,
+                TimeProvider timeProvider)
             {
                 if (delay != TimeSpan.Zero)
-                    await Task.Delay(delay);
-                await target.SubmitAsync(message, sender);
-            }).ConfigureAwait(false);
+                    await Task.Delay(delay, timeProvider, CancellationToken.None).ConfigureAwait(false);
+                else
+                    await Task.Yield();
+                await target.SubmitAsync(message, sender).ConfigureAwait(false);
+            }
         }
         
         /// <summary>Delivers a message once after a delay given in milliseconds (fire-and-forget).</summary>
@@ -46,27 +67,45 @@
         /// <param name="sender">The sender to attach, or <see langword="null"/>.</param>
         /// <returns>An <see cref="ICancelable"/> that cancels the pending delivery.</returns>
         public static ICancelable ScheduleTellOnceCancelable<T>(ICanSubmit target, TimeSpan delay, T message, IDataBlockRef? sender)
-        {
-            var cancellation = new Cancelable();
-            var stoppingToken = cancellation.Token;
+            => ScheduleTellOnceCancelable(target, delay, message, sender, TimeProvider.System);
 
-            _ = Task.Run(async () =>
+        /// <summary>
+        /// Delivers a message once after <paramref name="delay"/> measured on <paramref name="timeProvider"/>,
+        /// returning a handle to cancel it beforehand. The delay is registered with the provider before this method
+        /// returns, so a fake clock advanced right afterwards fires it.
+        /// </summary>
+        /// <typeparam name="T">The message type.</typeparam>
+        /// <param name="target">The block to deliver to.</param>
+        /// <param name="delay">Delay before delivery.</param>
+        /// <param name="message">The message to send.</param>
+        /// <param name="sender">The sender to attach, or <see langword="null"/>.</param>
+        /// <param name="timeProvider">The clock the delay runs on.</param>
+        /// <returns>An <see cref="ICancelable"/> that cancels the pending delivery.</returns>
+        public static ICancelable ScheduleTellOnceCancelable<T>(ICanSubmit target, TimeSpan delay, T message, IDataBlockRef? sender,
+            TimeProvider timeProvider)
+        {
+            ArgumentNullException.ThrowIfNull(timeProvider);
+            var cancellation = new Cancelable();
+            _ = DeliverOnceAsync(target, delay, message, sender, timeProvider, cancellation);
+            return cancellation;
+
+            static async Task DeliverOnceAsync(ICanSubmit target, TimeSpan delay, T message, IDataBlockRef? sender,
+                TimeProvider timeProvider, Cancelable cancellation)
             {
                 using (cancellation)
                 {
+                    var stoppingToken = cancellation.Token;
                     try
                     {
-                        await Task.Delay(delay, stoppingToken);
+                        await Task.Delay(delay, timeProvider, stoppingToken).ConfigureAwait(false);
                         if (!stoppingToken.IsCancellationRequested)
-                            await target.SubmitAsync(message, sender);
+                            await target.SubmitAsync(message, sender).ConfigureAwait(false);
                     }
                     catch (TaskCanceledException)
                     {
                     }
                 }
-            }).ConfigureAwait(false);
-
-            return cancellation;
+            }
         }
 
         /// <summary>Delivers a message once after a delay given in milliseconds, returning a cancellation handle.</summary>
@@ -91,30 +130,48 @@
         /// <param name="sender">The sender to attach, or <see langword="null"/>.</param>
         /// <returns>An <see cref="ICancelable"/> that stops the repeating schedule.</returns>
         public static ICancelable ScheduleTellRepeatedly<T>(ICanSubmit target, TimeSpan frequency, T message, IDataBlockRef? sender)
-        {
-            var cancellation = new Cancelable();
-            var stoppingToken = cancellation.Token;
+            => ScheduleTellRepeatedly(target, frequency, message, sender, TimeProvider.System);
 
-            _ = Task.Run(async () =>
+        /// <summary>
+        /// Repeatedly delivers a message to <paramref name="target"/> every <paramref name="frequency"/> measured on
+        /// <paramref name="timeProvider"/> until the returned handle is cancelled. The first delay is registered
+        /// with the provider before this method returns.
+        /// </summary>
+        /// <typeparam name="T">The message type.</typeparam>
+        /// <param name="target">The block to deliver to.</param>
+        /// <param name="frequency">Interval between deliveries.</param>
+        /// <param name="message">The message to send each interval.</param>
+        /// <param name="sender">The sender to attach, or <see langword="null"/>.</param>
+        /// <param name="timeProvider">The clock the interval runs on.</param>
+        /// <returns>An <see cref="ICancelable"/> that stops the repeating schedule.</returns>
+        public static ICancelable ScheduleTellRepeatedly<T>(ICanSubmit target, TimeSpan frequency, T message, IDataBlockRef? sender,
+            TimeProvider timeProvider)
+        {
+            ArgumentNullException.ThrowIfNull(timeProvider);
+            var cancellation = new Cancelable();
+            _ = DeliverRepeatedlyAsync(target, frequency, message, sender, timeProvider, cancellation);
+            return cancellation;
+
+            static async Task DeliverRepeatedlyAsync(ICanSubmit target, TimeSpan frequency, T message, IDataBlockRef? sender,
+                TimeProvider timeProvider, Cancelable cancellation)
             {
                 using (cancellation)
                 {
+                    var stoppingToken = cancellation.Token;
                     try
                     {
                         while (!stoppingToken.IsCancellationRequested)
                         {
-                            await Task.Delay(frequency, stoppingToken);
+                            await Task.Delay(frequency, timeProvider, stoppingToken).ConfigureAwait(false);
                             if (!stoppingToken.IsCancellationRequested)
-                                await target.SubmitAsync(message, sender);
+                                await target.SubmitAsync(message, sender).ConfigureAwait(false);
                         }
                     }
                     catch (TaskCanceledException)
                     {
                     }
                 }
-            }).ConfigureAwait(false);
-
-            return cancellation;
+            }
         }
         
         /// <summary>Repeatedly delivers a message at an interval given in milliseconds until cancelled.</summary>

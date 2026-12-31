@@ -21,8 +21,8 @@ namespace CloudMesh.DataBlocks
     {
         private readonly List<T> messages;
         private readonly int maxCapacity;
-        private readonly long maxWaitMs;
-        private long arrivalTickFirstMessageOfBatch;
+        private readonly TimeSpan maxWait;
+        private long arrivalTimestampFirstMessageOfBatch;
         private ICancelable? flushTimer = null;
 
         private class Flush
@@ -34,10 +34,20 @@ namespace CloudMesh.DataBlocks
         /// <param name="maxCapacity">Maximum batch size; reaching it triggers an immediate flush. Also the mailbox capacity.</param>
         /// <param name="maxWaitTimeToFlush">Maximum time to hold a partial batch after its first message before flushing.</param>
         public BufferBlock(int maxCapacity, TimeSpan maxWaitTimeToFlush)
-            : base(maxCapacity)
+            : this(maxCapacity, maxWaitTimeToFlush, TimeProvider.System)
+        {
+        }
+
+        /// <summary>Creates the buffer block with its flush timer and batch age measured on <paramref name="timeProvider"/>.</summary>
+        /// <param name="maxCapacity">Maximum batch size; reaching it triggers an immediate flush. Also the mailbox capacity.</param>
+        /// <param name="maxWaitTimeToFlush">Maximum time to hold a partial batch after its first message before flushing.</param>
+        /// <param name="timeProvider">The clock the flush timer runs on; pass a fake provider in tests to advance time deterministically.</param>
+        public BufferBlock(int maxCapacity, TimeSpan maxWaitTimeToFlush, TimeProvider timeProvider)
+            : base(maxCapacity, timeProvider)
         {
             this.maxCapacity = maxCapacity;
-            this.maxWaitMs = (long)maxWaitTimeToFlush.TotalMilliseconds;
+            // Whole milliseconds, as before: a sub-millisecond remainder never schedules a flush.
+            this.maxWait = TimeSpan.FromMilliseconds((long)maxWaitTimeToFlush.TotalMilliseconds);
             messages = new List<T>(maxCapacity);
 
             ReceiveAsync<Flush>(_ =>
@@ -58,7 +68,7 @@ namespace CloudMesh.DataBlocks
         private ValueTask OnOneReceived(T one)
         {
             if (messages.Count == 0) // First message of new batch?
-                arrivalTickFirstMessageOfBatch = Environment.TickCount64;
+                arrivalTimestampFirstMessageOfBatch = TimeProvider.GetTimestamp();
             messages.Add(one);
             return FlushMaybeAsync();
         }
@@ -66,7 +76,7 @@ namespace CloudMesh.DataBlocks
         private ValueTask OnManyReceived(T[] many)
         {
             if (messages.Count == 0) // First message of new batch?
-                arrivalTickFirstMessageOfBatch = Environment.TickCount64;
+                arrivalTimestampFirstMessageOfBatch = TimeProvider.GetTimestamp();
             messages.AddRange(many);
             return FlushMaybeAsync();
         }
@@ -74,7 +84,7 @@ namespace CloudMesh.DataBlocks
         private ValueTask OnAnyReceived(Value any)
         {
             if (messages.Count == 0) // First message of new batch?
-                arrivalTickFirstMessageOfBatch = Environment.TickCount64;
+                arrivalTimestampFirstMessageOfBatch = TimeProvider.GetTimestamp();
             if (any.Type!.IsArray)
             {
                 if (any.TryGetValue<T[]>(out var array))
@@ -113,15 +123,15 @@ namespace CloudMesh.DataBlocks
                     await InternalFlushAsync();
                 } while (messages.Count > maxCapacity);
 
-                arrivalTickFirstMessageOfBatch = Environment.TickCount64;
+                arrivalTimestampFirstMessageOfBatch = TimeProvider.GetTimestamp();
 
                 await Impl();
             }
 
             ValueTask Impl()
             {
-                var elapsedMs = Environment.TickCount64 - arrivalTickFirstMessageOfBatch;
-                var hasMaxWaitTimePassed = elapsedMs >= maxWaitMs;
+                var elapsed = TimeProvider.GetElapsedTime(arrivalTimestampFirstMessageOfBatch);
+                var hasMaxWaitTimePassed = elapsed >= maxWait;
 
                 if (hasMaxWaitTimePassed)
                 {
@@ -142,12 +152,13 @@ namespace CloudMesh.DataBlocks
 
                 if (flushTimer is null)
                 {
-                    var timeToNextFlush = TimeSpan.FromMilliseconds(maxWaitMs - elapsedMs);
+                    var timeToNextFlush = maxWait - elapsed;
                     flushTimer = DataBlockScheduler.ScheduleTellOnceCancelable(
                         this, 
                         timeToNextFlush, 
                         Flush.Instance, 
-                        this);
+                        this,
+                        TimeProvider);
                     Debug.WriteLine($"[{Path}] Flush timer started");
                 }
 
