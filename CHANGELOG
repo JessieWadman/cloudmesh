@@ -1,3 +1,8 @@
+# 2027-01-01
+
+- Fix (CloudMesh.DataBlocks): `TestProbe.Expect` and `ExpectNoMessage` wake when a message arrives. They looked for one every 10 ms, so a test
+  that exchanges many messages spent its time asleep.
+
 # 2026-12-31
 
 - Feature (CloudMesh.DataBlocks): the DataBlock timers take a `TimeProvider`, so tests advance a fake clock instead of sleeping.
