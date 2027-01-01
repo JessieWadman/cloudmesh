@@ -24,25 +24,11 @@ public class TestProbe : CaptureBlock
     /// <exception cref="InvalidOperationException">A message was received.</exception>
     public void ExpectNoMessage(int timeToWaitInMilliseconds = 5000)
     {
-        var waitUntil = DateTime.UtcNow.AddMilliseconds(timeToWaitInMilliseconds);
-        while (true)
-        {
-            lock (Locker)
-            {
-                if (Messages.TryDequeue(out var result))
-                {
-                    throw new InvalidOperationException(
-                        $"Expected no message to be received, but got one of type {(result == null ? "null" : result.GetType().Name)}");
-                }
-            }
-
-            Thread.Sleep(10);
-
-            if (DateTime.UtcNow >= waitUntil)
-                return;
-        }
+        if (TryTake(timeToWaitInMilliseconds, out var result))
+            throw new InvalidOperationException(
+                $"Expected no message to be received, but got one of type {(result == null ? "null" : result.GetType().Name)}");
     }
-    
+
     /// <summary>
     /// Waits for and returns the next message, asserting it is of type <typeparamref name="T"/> (and optionally
     /// satisfies <paramref name="predicate"/>).
@@ -55,28 +41,31 @@ public class TestProbe : CaptureBlock
     /// <exception cref="InvalidOperationException">The message was of the wrong type or failed the predicate.</exception>
     public T Expect<T>(int timeToWaitInMilliseconds = 10000, Func<T, bool>? predicate = null)
     {
-        var waitUntil = DateTime.UtcNow.AddMilliseconds(timeToWaitInMilliseconds); 
-        while (true) 
-        {
-            lock (Locker)
-            {
-                if (Messages.TryDequeue(out var result)) 
-                {
-                    if (result is T value)
-                    {
-                        if (predicate == null || predicate(value))
-                            return value;
-                        throw new InvalidOperationException($"Expect message of type {typeof(T).Name} and got one, but the predicate failed.");
-                    }
+        if (!TryTake(timeToWaitInMilliseconds, out var result))
+            throw new TimeoutException("No message received within the expected time.");
 
-                    throw new InvalidOperationException($"Expect message of type {typeof(T).Name} but got {result?.GetType().Name ?? "null"}"); 
-                }
+        if (result is not T value)
+            throw new InvalidOperationException($"Expect message of type {typeof(T).Name} but got {result?.GetType().Name ?? "null"}");
+        if (predicate != null && !predicate(value))
+            throw new InvalidOperationException($"Expect message of type {typeof(T).Name} and got one, but the predicate failed.");
+        return value;
+    }
+
+    // The arrival of a message ends the wait at once. The wait is also cut in steps, for a derived class that puts a message in
+    // the queue itself and does not pulse the lock.
+    private bool TryTake(int timeToWaitInMilliseconds, out object? message)
+    {
+        const int step = 10;
+        var started = Environment.TickCount64;
+        lock (Locker)
+        {
+            while (!Messages.TryDequeue(out message))
+            {
+                var left = timeToWaitInMilliseconds - (Environment.TickCount64 - started);
+                if (left <= 0) return false;
+                Monitor.Wait(Locker, (int)Math.Min(left, step));
             }
-                
-            if (DateTime.UtcNow > waitUntil) 
-                throw new TimeoutException("No message received within the expected time.");
-                
-            Thread.Sleep(10);
-        }  
+            return true;
+        }
     }
 }

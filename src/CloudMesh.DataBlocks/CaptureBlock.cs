@@ -13,7 +13,7 @@ public class CaptureBlock : IDataBlockRef
 {
     /// <summary>The recorded messages, in arrival order.</summary>
     protected readonly Queue<object?> Messages = new();
-    /// <summary>Lock guarding <see cref="Messages"/>.</summary>
+    /// <summary>Lock guarding <see cref="Messages"/>, pulsed when a message arrives.</summary>
     protected readonly object Locker = new();
 
     /// <inheritdoc/>
@@ -26,18 +26,18 @@ public class CaptureBlock : IDataBlockRef
     /// <inheritdoc/>
     public ValueTask SubmitAsync<T>(T message, IDataBlockRef? sender)
     {
-        lock (Locker) 
-        { 
-            if (message is Value v) 
-                Messages.Enqueue(v.As<object>()); 
-            else
-                Messages.Enqueue(message); 
-        } 
-        return ValueTask.CompletedTask; 
+        Record(message);
+        return ValueTask.CompletedTask;
     }
 
     /// <inheritdoc/>
     public bool TrySubmit<T>(T message, IDataBlockRef? sender)
+    {
+        Record(message);
+        return true;
+    }
+
+    private void Record<T>(T message)
     {
         lock (Locker)
         {
@@ -45,9 +45,8 @@ public class CaptureBlock : IDataBlockRef
                 Messages.Enqueue(v.As<object>());
             else
                 Messages.Enqueue(message);
+            Monitor.PulseAll(Locker); // wakes a TestProbe that waits for a message
         }
-
-        return true;
     }
 
     /// <summary>Returns all recorded messages (in arrival order) and clears the queue.</summary>
